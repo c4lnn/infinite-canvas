@@ -56,93 +56,6 @@ type userLocalModelChannelInput struct {
 	Models   []string `json:"models"`
 }
 
-func SelectUserLocalModelChannelForModel(userID string, modelName string, channelID string) (model.ModelChannel, error) {
-	userID = strings.TrimSpace(userID)
-	modelName = strings.TrimSpace(modelName)
-	channelID = strings.TrimSpace(channelID)
-	if userID == "" {
-		return model.ModelChannel{}, errors.New("请先登录")
-	}
-	if modelName == "" {
-		return model.ModelChannel{}, errors.New("缺少模型名称")
-	}
-	if channelID == "" {
-		return model.ModelChannel{}, errors.New("缺少模型渠道")
-	}
-	config, ok, err := repository.GetUserConfig(userID)
-	if err != nil {
-		return model.ModelChannel{}, err
-	}
-	if !ok || strings.TrimSpace(config.ModelConfig) == "" {
-		return model.ModelChannel{}, errors.New("本地渠道不存在")
-	}
-	var modelConfig userModelConfigInput
-	if err := json.Unmarshal([]byte(config.ModelConfig), &modelConfig); err != nil {
-		return model.ModelChannel{}, err
-	}
-	for _, channel := range modelConfig.LocalChannels {
-		if strings.TrimSpace(channel.ID) != channelID {
-			continue
-		}
-		baseURL := strings.TrimSpace(channel.BaseURL)
-		apiKey := strings.TrimSpace(channel.APIKey)
-		if baseURL == "" || apiKey == "" {
-			return model.ModelChannel{}, errors.New("本地渠道配置不完整")
-		}
-		models := userLocalChannelModels(channel.Models)
-		if len(models) > 0 && !userLocalChannelHasModel(models, modelName) {
-			return model.ModelChannel{}, errors.New("本地渠道不支持该模型")
-		}
-		protocol := strings.ToLower(strings.TrimSpace(channel.Protocol))
-		if protocol == "" {
-			protocol = "openai"
-		}
-		parameterTranslation := ""
-		for _, translation := range modelConfig.ChannelTranslations {
-			if translation.ChannelID == channelID {
-				parameterTranslation = translation.ParameterTranslation
-				break
-			}
-		}
-		return model.ModelChannel{
-			ID:                   channelID,
-			Protocol:             protocol,
-			Name:                 firstVideoTaskValue(strings.TrimSpace(channel.Name), "本地直连"),
-			BaseURL:              baseURL,
-			APIKey:               apiKey,
-			Models:               models,
-			Weight:               1,
-			Timeout:              600,
-			Enabled:              true,
-			ParameterTranslation: parameterTranslation,
-		}, nil
-	}
-	return model.ModelChannel{}, errors.New("本地渠道不存在")
-}
-
-func userLocalChannelModels(models []string) []string {
-	result := make([]string, 0, len(models))
-	seen := map[string]bool{}
-	for _, item := range models {
-		modelName := strings.TrimSpace(item)
-		if modelName == "" || seen[modelName] {
-			continue
-		}
-		result = append(result, modelName)
-		seen[modelName] = true
-	}
-	return result
-}
-
-func userLocalChannelHasModel(models []string, modelName string) bool {
-	for _, item := range models {
-		if strings.EqualFold(strings.TrimSpace(item), modelName) {
-			return true
-		}
-	}
-	return false
-}
-
 func CurrentUserConfig(ctx context.Context) (UserConfigPayload, error) {
 	user, ok := UserFromContext(ctx)
 	if !ok || user.ID == "" {
@@ -154,9 +67,8 @@ func CurrentUserConfig(ctx context.Context) (UserConfigPayload, error) {
 	}
 	result := UserConfigPayload{
 		SyncCapabilities: map[string]bool{
-			"userData":  true,
-			"workflows": true,
-			"assets":    true,
+			"userData": true,
+			"assets":   true,
 		},
 	}
 	if !ok {

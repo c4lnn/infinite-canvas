@@ -19,21 +19,37 @@ import (
 )
 
 const userModelChannelHeader = "X-User-Model-Channel-ID"
+const sub2APIKeyIDHeader = "X-Sub2API-Key-ID"
 
-func selectAIRequestChannel(user model.AuthUser, modelName string, channelID string, userChannelID string, publicOnly bool) (model.ModelChannel, string, error) {
-	userChannelID = strings.TrimSpace(userChannelID)
-	if userChannelID != "" {
-		channel, err := service.SelectUserLocalModelChannelForModel(user.ID, modelName, userChannelID)
-		return channel, userChannelID, err
+func isSub2APIChannel(channel model.ModelChannel) bool {
+	return strings.HasPrefix(strings.TrimSpace(channel.ID), "sub2api-key:")
+}
+
+func isTrustedChannelTargetURL(channel model.ModelChannel, targetURL string) bool {
+	if !isSub2APIChannel(channel) {
+		return true
 	}
-	if !service.UserCanUseRemoteModelChannel(user) {
-		return model.ModelChannel{}, "", fmt.Errorf("当前账号未开放云端渠道")
+	return service.IsSub2APIGatewayURL(targetURL)
+}
+
+func selectAIRequestChannelWithKey(user model.AuthUser, modelName string, channelID string, userChannelID string, sub2apiKeyHeader string, endpoint string) (model.ModelChannel, string, int64, error) {
+	keyRef := firstNonEmpty(strings.TrimSpace(sub2apiKeyHeader), strings.TrimSpace(userChannelID), strings.TrimSpace(channelID))
+	channel, keyID, err := service.SelectUserSub2APIChannel(user.ID, keyRef, modelName, endpoint)
+	if err != nil {
+		return model.ModelChannel{}, "", 0, err
 	}
-	channel, err := service.SelectModelChannelForModel(modelName, channelID, publicOnly)
-	return channel, "", err
+	return channel, channel.ID, keyID, nil
 }
 
 func failAIChannelSelect(w http.ResponseWriter, err error, fallback string) {
+	if safe, ok := err.(interface{ SafeMessage() string }); ok {
+		if st, hasStatus := err.(interface{ HTTPStatus() int }); hasStatus && st.HTTPStatus() > 0 {
+			FailWithStatus(w, st.HTTPStatus(), safe.SafeMessage())
+			return
+		}
+		Fail(w, safe.SafeMessage())
+		return
+	}
 	message := strings.TrimSpace(err.Error())
 	switch message {
 	case "当前账号未开放云端渠道", "请先登录", "缺少模型名称", "缺少模型渠道", "本地渠道不存在", "本地渠道配置不完整", "本地渠道不支持该模型", "指定模型渠道不可用", "模型未开放":
@@ -107,10 +123,14 @@ func proxyAIGetRequest(w http.ResponseWriter, r *http.Request, path string) {
 	if strings.TrimSpace(modelName) == "" {
 		modelName = "Agnes-Video-V2.0"
 	}
-	channel, _, err := selectAIRequestChannel(user, modelName, r.Header.Get("X-Model-Channel-ID"), r.Header.Get(userModelChannelHeader), false)
+	channel, _, _, err := selectAIRequestChannelWithKey(user, modelName, r.Header.Get("X-Model-Channel-ID"), r.Header.Get(userModelChannelHeader), r.Header.Get(sub2APIKeyIDHeader), path)
 	if err != nil {
 		log.Printf("AI proxy select channel failed: model=%s err=%v", modelName, err)
 		failAIChannelSelect(w, err, "AI 接口请求失败")
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(channel.Protocol), service.ModelChannelProtocolGrok2API) && strings.HasPrefix(path, "/tts/voices") {
+		serveGrokTTSVoices(w, r.Context(), channel)
 		return
 	}
 	upstreamPath := resolveAIProxyPath(channel, modelName, path)
@@ -123,7 +143,7 @@ func proxyAIGetRequest(w http.ResponseWriter, r *http.Request, path string) {
 	} else {
 		request, err = http.NewRequest(method, resolveAIProxyURL(channel, modelName, upstreamPath), nil)
 	}
-	if err != nil {
+	if err != nil || !isTrustedChannelTargetURL(channel, request.URL.String()) {
 		Fail(w, "AI 接口请求失败")
 		return
 	}
@@ -147,29 +167,13 @@ func proxyAIRequest(w http.ResponseWriter, r *http.Request, path string) {
 		Fail(w, "未登录或权限不足")
 		return
 	}
-	videoAnalysisID := r.Header.Get("X-Canvas-Video-Analysis-ID")
-	redactVideoFrames := path == "/chat/completions" && videoAnalysisID != ""
-	if redactVideoFrames && !service.CanUseCanvasVideoAnalysis(videoAnalysisID, user.ID) {
-		Fail(w, "视频分析已结束或不存在")
-		return
-	}
-	channel, userChannelID, err := selectAIRequestChannel(user, modelName, r.Header.Get("X-Model-Channel-ID"), r.Header.Get(userModelChannelHeader), true)
+	channel, _, _, err := selectAIRequestChannelWithKey(user, modelName, r.Header.Get("X-Model-Channel-ID"), r.Header.Get(userModelChannelHeader), r.Header.Get(sub2APIKeyIDHeader), path)
 	if err != nil {
 		log.Printf("AI proxy select channel failed: model=%s err=%v", modelName, err)
 		failAIChannelSelect(w, err, "AI 接口请求失败")
 		return
 	}
-	credits := 0.0
-	if userChannelID == "" {
-		credits, err = service.ModelCost(modelName)
-		if err != nil {
-			log.Printf("AI proxy read model cost failed: model=%s err=%v", modelName, err)
-			Fail(w, "AI 接口请求失败")
-			return
-		}
-		credits *= float64(readAIRequestCount(body, contentType, false))
-	}
-	if serveParameterTranslation(w, r, body, path, channel, user, credits, startedAt) {
+	if serveParameterTranslation(w, r, body, path, channel, user, startedAt) {
 		return
 	}
 	upstreamPath := resolveAIProxyPath(channel, modelName, path)
@@ -180,7 +184,7 @@ func proxyAIRequest(w http.ResponseWriter, r *http.Request, path string) {
 	if err != nil {
 		log.Printf("AI proxy normalize %s request failed: model=%s err=%v", prepared.failureLabel, modelName, err)
 		message := "AI 接口请求失败"
-		if prepared.failureLabel == "MiMo TTS" || prepared.failureLabel == "MiniMax TTS" || prepared.failureLabel == "AutoDL" {
+		if prepared.failureLabel == "MiMo TTS" || prepared.failureLabel == "MiniMax TTS" || prepared.failureLabel == "AutoDL" || prepared.failureLabel == "Grok TTS" {
 			message = err.Error()
 		}
 		Fail(w, message)
@@ -194,7 +198,12 @@ func proxyAIRequest(w http.ResponseWriter, r *http.Request, path string) {
 		return
 	}
 	body, contentType, upstreamPath = prepared.body, prepared.contentType, prepared.path
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, service.BuildModelChannelURL(channel, upstreamPath), bytes.NewReader(body))
+	targetURL := service.BuildModelChannelURL(channel, upstreamPath)
+	if !isTrustedChannelTargetURL(channel, targetURL) {
+		Fail(w, "目标地址不在允许的 Sub2API 网关范围内")
+		return
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
 	if err != nil {
 		log.Printf("AI proxy build request failed: url=%s err=%v", service.BuildModelChannelURL(channel, upstreamPath), err)
 		Fail(w, "AI 接口请求失败")
@@ -204,12 +213,6 @@ func proxyAIRequest(w http.ResponseWriter, r *http.Request, path string) {
 	if contentType != "" {
 		request.Header.Set("Content-Type", contentType)
 	}
-	if credits > 0 {
-		if err := service.ConsumeUserCredits(user.ID, modelName, credits, upstreamPath); err != nil {
-			FailError(w, err)
-			return
-		}
-	}
 	copyAIResponse(w, request, channel, aiLogContext{
 		StartedAt:       startedAt,
 		Endpoint:        path,
@@ -218,15 +221,8 @@ func proxyAIRequest(w http.ResponseWriter, r *http.Request, path string) {
 		Channel:         channel,
 		UserID:          user.ID,
 		UserDisplayName: firstNonEmpty(user.DisplayName, user.Username),
-		Credits:         credits,
-		RequestBody:     summarizeAIRequest(body, contentType, redactVideoFrames),
-	}, func() {
-		if credits > 0 && ctx.Err() == nil {
-			if err := service.RefundUserCredits(user.ID, modelName, credits, upstreamPath); err != nil {
-				log.Printf("AI proxy refund credits failed: user=%s model=%s credits=%g err=%v", user.ID, modelName, credits, err)
-			}
-		}
-	})
+		RequestBody:     summarizeAIRequest(body, contentType),
+	}, nil)
 }
 
 func geminiStreamRequested(body []byte) bool {
@@ -244,7 +240,6 @@ type aiLogContext struct {
 	Channel         model.ModelChannel
 	UserID          string
 	UserDisplayName string
-	Credits         float64
 	RequestBody     string
 	OutcomeKnown    bool
 }
@@ -270,9 +265,6 @@ func copyAIResponse(w http.ResponseWriter, request *http.Request, channel model.
 		}
 		saveAIProxyLog(logContext, response.StatusCode, string(payload), strings.TrimSpace(string(payload)))
 		message := readUpstreamAIErrorMessage(payload, response.StatusCode)
-		if service.IsTokenDanceChannel(channel) {
-			message = firstNonEmpty(service.TokenDanceRecoveryMessage(response.Header.Get("TokenDance-Recovery-Action")), message)
-		}
 		Fail(w, message)
 		return
 	}
@@ -338,7 +330,6 @@ func saveAIProxyLog(context aiLogContext, status int, responseBody string, error
 		ChannelName:     context.Channel.Name,
 		Status:          status,
 		DurationMs:      time.Since(context.StartedAt).Milliseconds(),
-		Credits:         context.Credits,
 		RequestBody:     context.RequestBody,
 		ResponseBody:    responseBody,
 		Error:           errorMessage,
@@ -355,13 +346,13 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-func summarizeAIRequest(body []byte, contentType string, redactVideoFrames ...bool) string {
+func summarizeAIRequest(body []byte, contentType string) string {
 	if strings.HasPrefix(contentType, "multipart/form-data") {
 		return summarizeMultipartAIRequest(body, contentType)
 	}
 	var payload any
 	if err := json.Unmarshal(body, &payload); err == nil {
-		redactLargeImages(&payload, len(redactVideoFrames) > 0 && redactVideoFrames[0])
+		redactLargeImages(&payload)
 		if encoded, err := json.MarshalIndent(payload, "", "  "); err == nil {
 			return string(encoded)
 		}
@@ -424,28 +415,20 @@ func readUpstreamAIErrorMessage(body []byte, statusCode int) string {
 	return "AI 接口请求失败"
 }
 
-func redactLargeImages(value *any, redactVideoFrames bool) {
+func redactLargeImages(value *any) {
 	switch typed := (*value).(type) {
 	case map[string]any:
-		if redactVideoFrames {
-			if inline, ok := typed["inlineData"].(map[string]any); ok {
-				mimeType, _ := inline["mimeType"].(string)
-				if data, ok := inline["data"].(string); ok && strings.HasPrefix(mimeType, "image/") {
-					inline["data"] = fmt.Sprintf("[redacted media/string len=%d]", len(data))
-				}
-			}
-		}
 		for key, item := range typed {
 			if text, ok := item.(string); ok && (strings.HasPrefix(text, "data:image/") || strings.HasPrefix(text, "data:video/") || strings.HasPrefix(text, "data:audio/") || len(text) > 2048 && looksLikeBase64(text)) {
 				typed[key] = fmt.Sprintf("[redacted media/string len=%d]", len(text))
 				continue
 			}
-			redactLargeImages(&item, redactVideoFrames)
+			redactLargeImages(&item)
 			typed[key] = item
 		}
 	case []any:
 		for index, item := range typed {
-			redactLargeImages(&item, redactVideoFrames)
+			redactLargeImages(&item)
 			typed[index] = item
 		}
 	}
@@ -499,93 +482,6 @@ func readMultipartModel(body []byte, contentType string) string {
 	return ""
 }
 
-func readAIRequestCount(body []byte, contentType string, video bool) int {
-	count := 1
-	var videoPayload map[string]any
-	if strings.HasPrefix(contentType, "multipart/form-data") {
-		_, params, err := mime.ParseMediaType(contentType)
-		if err != nil {
-			return count
-		}
-		form, err := multipart.NewReader(bytes.NewReader(body), params["boundary"]).ReadForm(32 << 20)
-		if err != nil {
-			return count
-		}
-		defer form.RemoveAll()
-		if video {
-			count = 0
-			for _, field := range []string{"seconds", "duration"} {
-				if values := form.Value[field]; len(values) > 0 {
-					if _, err := fmt.Sscan(values[0], &count); err == nil && count != 0 {
-						break
-					}
-				}
-			}
-		} else if values := form.Value["n"]; len(values) > 0 {
-			_, _ = fmt.Sscan(values[0], &count)
-		}
-	} else if video {
-		count = 0
-		if json.Unmarshal(body, &videoPayload) == nil {
-			for _, field := range []string{"seconds", "duration", "parameters.durationSeconds"} {
-				if _, err := fmt.Sscan(readStringPath(videoPayload, field), &count); err == nil && count != 0 {
-					break
-				}
-			}
-		}
-	} else {
-		var payload struct {
-			N int `json:"n"`
-		}
-		_ = json.Unmarshal(body, &payload)
-		count = payload.N
-	}
-	if video && count == -1 {
-		return 15
-	}
-	if video && count < 1 {
-		frames := readIntPath(videoPayload, "num_frames")
-		frameRate := readIntPath(videoPayload, "frame_rate")
-		if frames > 1 && frameRate > 0 {
-			count = (frames - 1 + frameRate - 1) / frameRate
-		}
-	}
-	if count < 1 {
-		return 1
-	}
-	return count
-}
-
-func readAIRequestResolution(body []byte, contentType string) string {
-	if strings.HasPrefix(contentType, "multipart/form-data") {
-		_, params, err := mime.ParseMediaType(contentType)
-		if err != nil {
-			return ""
-		}
-		form, err := multipart.NewReader(bytes.NewReader(body), params["boundary"]).ReadForm(32 << 20)
-		if err != nil {
-			return ""
-		}
-		defer form.RemoveAll()
-		for _, field := range []string{"resolution_name", "resolution"} {
-			if values := form.Value[field]; len(values) > 0 {
-				return values[0]
-			}
-		}
-		return ""
-	}
-	var payload map[string]any
-	if json.Unmarshal(body, &payload) != nil {
-		return ""
-	}
-	return firstNonEmpty(
-		readStringPath(payload, "resolution_name"),
-		readStringPath(payload, "resolution"),
-		readStringPath(payload, "parameters.resolution"),
-		readStringPath(payload, "_parameterTranslation.variables.resolution"),
-	)
-}
-
 func resolveAIProxyURL(channel model.ModelChannel, modelName string, path string) string {
 	for _, adapter := range builtinAIProtocols {
 		if adapter.url != nil {
@@ -635,4 +531,47 @@ type aiError struct {
 
 func (err *aiError) Error() string {
 	return err.message
+}
+
+func serveGrokTTSVoices(w http.ResponseWriter, ctx context.Context, channel model.ModelChannel) {
+	preset := []map[string]any{
+		{"voice_id": "eve", "name": "Eve"},
+		{"voice_id": "ara", "name": "Ara"},
+		{"voice_id": "rex", "name": "Rex"},
+		{"voice_id": "sal", "name": "Sal"},
+		{"voice_id": "leo", "name": "Leo"},
+	}
+	seen := map[string]bool{"eve": true, "ara": true, "rex": true, "sal": true, "leo": true}
+	customURL := service.BuildModelChannelURL(channel, "/custom-voices")
+	if isTrustedChannelTargetURL(channel, customURL) {
+		if req, err := http.NewRequestWithContext(ctx, http.MethodGet, customURL, nil); err == nil {
+			service.SetModelChannelAuthHeader(req, channel)
+			if resp, doErr := service.HTTPClientForChannel(channel).Do(req); doErr == nil {
+				body, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+				_ = resp.Body.Close()
+				if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+					var parsed struct {
+						Voices []map[string]any `json:"voices"`
+						Data   []map[string]any `json:"data"`
+					}
+					if json.Unmarshal(body, &parsed) == nil {
+						for _, item := range append(parsed.Voices, parsed.Data...) {
+							id := strings.TrimSpace(toStringSafe(item["voice_id"]))
+							if id == "" {
+								id = strings.TrimSpace(toStringSafe(item["id"]))
+							}
+							if id != "" && !seen[id] {
+								seen[id] = true
+								preset = append(preset, map[string]any{
+									"voice_id": id,
+									"name":     firstNonEmpty(strings.TrimSpace(toStringSafe(item["name"])), id),
+								})
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	writeJSON(w, map[string]any{"voices": preset})
 }

@@ -1,6 +1,7 @@
 import { apiGet, apiPost } from "@/services/api/request";
 
 export const AUTH_TOKEN_KEY = "infinite-canvas-auth-token-v1";
+export const SUB2API_AUTH_TOKEN_STORAGE_KEY = "auth_token";
 
 export type UserRole = "guest" | "user" | "admin";
 
@@ -10,7 +11,6 @@ export type AuthUser = {
     displayName: string;
     avatarUrl: string;
     role: UserRole;
-    credits: number;
     createdAt: string;
     updatedAt: string;
 };
@@ -20,17 +20,17 @@ export type AuthSession = {
     user: AuthUser;
 };
 
-export type AuthPayload = {
-    username: string;
-    password: string;
-};
-
-export async function login(payload: AuthPayload) {
-    return apiPost<AuthSession>("/api/auth/login", payload);
+export function readSub2APIAuthToken() {
+    if (typeof window === "undefined") return "";
+    try {
+        return (window.localStorage.getItem(SUB2API_AUTH_TOKEN_STORAGE_KEY) || "").trim();
+    } catch {
+        return "";
+    }
 }
 
-export async function register(payload: AuthPayload) {
-    return apiPost<AuthSession>("/api/auth/register", payload);
+export async function exchangeSub2APISession(sub2apiToken: string) {
+    return apiPost<AuthSession>("/api/auth/sub2api", { token: sub2apiToken });
 }
 
 export async function fetchCurrentUser(token?: string) {

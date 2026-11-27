@@ -1,6 +1,7 @@
 import { channelProtocolForConfig, type AiConfig } from "@/stores/use-config-store";
 
 const grokTtsModels = new Set([
+    "tts",
     "grok-voice-latest",
     "grok-voice-think-fast-2.0",
     "grok-voice-think-fast-1.0",

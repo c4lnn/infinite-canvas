@@ -1,11 +1,10 @@
 import axios from "axios";
 import { nanoid } from "nanoid";
-import { WorkflowRequestError } from "./workflow-generation";
-import { BrowserParameterTranslation, findParameterTranslation, normalizeTranslationAspectRatio, translationBody, translationHeaders, translationMediaAddress, type MatchedTranslation, type TranslationInput, type TranslationResult } from "./channel-parameter-translation";
+import { withBasePath } from "@/constant/env";
+import { BrowserParameterTranslation, findParameterTranslation, normalizeTranslationAspectRatio, RetryableRequestError, translationBody, translationHeaders, translationMediaAddress, type MatchedTranslation, type TranslationInput, type TranslationResult } from "./channel-parameter-translation";
 
 import { dataUrlToFile, readFileAsDataUrl } from "@/lib/image-utils";
 import { isMiniMaxH3Config, normalizeMiniMaxH3Duration, normalizeMiniMaxH3Ratio, normalizeMiniMaxH3Resolution } from "@/lib/minimax-video";
-import { modelChannelAttributionHeaders } from "@/lib/model-channel";
 import { dataUrlToGeminiInlineData, geminiActionUrl, geminiDirectHeaders, geminiErrorMessage, geminiOperationUrl, isGeminiConfig, isGeminiVideoModel } from "@/lib/gemini";
 import { isGeminiVeo31Model, normalizeGeminiVideoDuration, normalizeGeminiVideoRatio, normalizeGeminiVideoResolution } from "@/lib/gemini-video";
 import { boolConfig, isSeedanceVideoConfig, normalizeSeedanceDuration, normalizeSeedanceRatio } from "@/lib/seedance-video";
@@ -20,7 +19,7 @@ import { useUserStore } from "@/stores/use-user-store";
 import type { ReferenceImage } from "@/types/image";
 import type { ReferenceAudio, ReferenceVideo } from "@/types/media";
 
-export type VideoResponse = { parameter_translation?: boolean; translationSnapshot?: LocalVideoTranslationSnapshot; id: string; task_id?: string; draft?: boolean; draft_task_id?: string; video_id?: string; source_id?: string; sourceId?: string; channelId?: string; userChannelId?: string; channelName?: string; workflowRef?: string; channel_id?: string; user_channel_id?: string; channel_name?: string; status?: string; video_url?: string; url?: string; storageKey?: string; progress?: number; error?: { message?: string }; size?: string; seconds?: string; model?: string; created_at?: string | number; createdAt?: string | number; started_at?: string | number; startedAt?: string | number; request_body?: string };
+export type VideoResponse = { parameter_translation?: boolean; translationSnapshot?: LocalVideoTranslationSnapshot; id: string; task_id?: string; draft?: boolean; draft_task_id?: string; video_id?: string; source_id?: string; sourceId?: string; channelId?: string; userChannelId?: string; channelName?: string; channel_id?: string; user_channel_id?: string; channel_name?: string; status?: string; video_url?: string; url?: string; storageKey?: string; progress?: number; error?: { message?: string }; size?: string; seconds?: string; model?: string; created_at?: string | number; createdAt?: string | number; started_at?: string | number; startedAt?: string | number; request_body?: string };
 type ApiVideoEnvelope = { code: number; data?: VideoResponse | VideoResponse[] | null; msg?: string; message?: string };
 type ApiVideoResponse = VideoResponse | ApiVideoEnvelope;
 export type VideoGenerationResult = { id: string; url: string; durationMs: number; width: number; height: number; bytes: number; mimeType: string; task: VideoResponse };
@@ -46,7 +45,7 @@ function usesAccountProxy(config: AiConfig) {
 }
 
 function aiApiUrl(config: AiConfig, path: string) {
-    if (usesAccountProxy(config)) return `/api/v1${path}`;
+    if (usesAccountProxy(config)) return withBasePath(`/api/v1${path}`);
     const channel = localChannelForActiveModel(config);
     return buildApiUrl(channel?.baseUrl || config.baseUrl, path);
 }
@@ -66,7 +65,7 @@ function aiVideoPollUrl(config: AiConfig, model: string, id: string) {
         return aiApiUrl(config, `/videos/${encodeURIComponent(id)}`);
     }
     if (usesAccountProxy(config)) {
-        return `/api/v1/videos/${encodeURIComponent(id)}`;
+        return withBasePath(`/api/v1/videos/${encodeURIComponent(id)}`);
     }
     const channel = localChannelForActiveModel(config);
     const baseUrl = agnesBaseUrl(channel?.baseUrl || config.baseUrl);
@@ -91,7 +90,6 @@ function aiHeaders(config: AiConfig) {
     if (isGeminiConfig(config)) return geminiDirectHeaders(config);
     return {
         Authorization: `Bearer ${localChannelForActiveModel(config)?.apiKey || config.apiKey}`,
-        ...modelChannelAttributionHeaders(channelProtocolForConfig(config)),
     };
 }
 
@@ -202,7 +200,7 @@ async function createTranslatedVideoTask(config: AiConfig, match: MatchedTransla
         options.signal?.throwIfAborted();
         options.onServerTask?.();
         const clientTaskId = options.clientTaskId || `client_video_task_${nanoid()}`;
-        const response = await axios.post<Blob>("/api/v1/videos", translationBody(config, input), {
+        const response = await axios.post<Blob>(withBasePath("/api/v1/videos"), translationBody(config, input), {
             responseType: "blob",
             headers: {
                 ...translationHeaders(config, match),
@@ -255,7 +253,7 @@ async function pollLocalTranslatedVideo(config: AiConfig, task: VideoResponse, s
             if (result.status === "completed") completed[id] = result;
         }
     } catch (error) {
-        if (!(error instanceof WorkflowRequestError && error.retryable)) throw error;
+        if (!(error instanceof RetryableRequestError && error.retryable)) throw error;
     } finally {
         translation.dispose();
     }
@@ -339,7 +337,7 @@ async function syncGeneratedVideo(task: VideoResponse, config: AiConfig, content
 
 export async function listVideoGenerationTasks(config: AiConfig) {
     if (!usesAccountProxy(config)) return [];
-    const payload = (await axios.get<ApiVideoEnvelope>("/api/v1/video-tasks", { headers: aiHeaders(config) })).data;
+    const payload = (await axios.get<ApiVideoEnvelope>(withBasePath("/api/v1/video-tasks"), { headers: aiHeaders(config) })).data;
     if (payload.code !== 0) throw new VideoRequestError(payload.msg || payload.message || "读取视频任务失败", payload);
     return Array.isArray(payload.data) ? payload.data.map(normalizeVideoResponse) : [];
 }
@@ -348,7 +346,7 @@ export async function deleteVideoGenerationTask(config: AiConfig, task?: VideoRe
     if (!usesAccountProxy(config) || !task) return;
     const id = task.id || task.task_id || task.video_id;
     if (!id) return;
-    const payload = (await axios.delete<ApiVideoEnvelope>(`/api/v1/video-tasks/${encodeURIComponent(id)}`, { headers: aiHeaders(config) })).data;
+    const payload = (await axios.delete<ApiVideoEnvelope>(withBasePath(`/api/v1/video-tasks/${encodeURIComponent(id)}`), { headers: aiHeaders(config) })).data;
     if (payload.code !== 0) throw new VideoRequestError(payload.msg || payload.message || "删除视频任务失败", payload);
 }
 
@@ -433,7 +431,6 @@ async function createVideoRequestBody(config: AiConfig, model: string, prompt: s
             ...(lastFrame ? { last_frame_url: lastFrame } : {}),
         };
     }
-    const tokenDance = videoChannelProtocol(config, model) === "tokendance";
     if (videoChannelProtocol(config, model) === "ark") return createArkSeedanceVideoRequestBody(config, model, prompt, input);
     const size = normalizeVideoSize(config.size);
     if (isGeminiVideoModel(model) && isGeminiConfig(config, model)) return createGeminiVeoRequestBody(config, model, prompt, input);
@@ -503,15 +500,14 @@ async function createVideoRequestBody(config: AiConfig, model: string, prompt: s
                 : normalizeVideoSecondsForModel(model, config.videoSeconds);
             body.append("seconds", seconds);
         }
-        if (tokenDance || isSeedanceVideoConfig(config)) body.append("size", normalizeSeedanceRatio(config.size));
+        if (isSeedanceVideoConfig(config)) body.append("size", normalizeSeedanceRatio(config.size));
         else if (size) body.append("size", size);
         body.append("resolution_name", normalizeVideoResolution(config.vquality));
         if (isKIEGrokVideoModel(config, model)) body.append("mode", normalizeGrokVideoMode(config.videoMode));
         else body.append("preset", "normal");
     }
-    if (tokenDance || motionControl) body.append("character_orientation", normalizeCharacterOrientation(config.videoCharacterOrientation));
-    if (tokenDance || apimartWan3 || supportsVideoAudioGeneration(model)) body.append("video_generate_audio", String(boolConfig(config.videoGenerateAudio, false)));
-    if (tokenDance) body.append("video_watermark", String(boolConfig(config.videoWatermark, false)));
+    if (motionControl) body.append("character_orientation", normalizeCharacterOrientation(config.videoCharacterOrientation));
+    if (apimartWan3 || supportsVideoAudioGeneration(model)) body.append("video_generate_audio", String(boolConfig(config.videoGenerateAudio, false)));
     const imageReferenceLimit = kieKlingOmni === "text-to-video" ? 0 : kieKlingOmni === "reference-to-video" ? input.references.length : kieKlingOmni === "transformation" ? 4 : kling ? 2 : 10;
     const files = await Promise.all(input.references.slice(0, imageReferenceLimit).map(imageReferenceToFormValue));
     files.forEach((file) => body.append("input_reference[]", file));
@@ -996,7 +992,7 @@ async function writeVideoAICallLog(config: AiConfig, model: string, endpoint: st
     const token = useUserStore.getState().token;
     if (!token) return;
     const channel = localChannelForActiveModel(config);
-    await fetch("/api/v1/ai-logs", {
+    await fetch(withBasePath("/api/v1/ai-logs"), {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
         body: JSON.stringify({
@@ -1007,7 +1003,6 @@ async function writeVideoAICallLog(config: AiConfig, model: string, endpoint: st
             channelName: channel?.name || "本地直连",
             status,
             durationMs: Date.now() - startedAt,
-            credits: 0,
             requestBody,
             responseBody,
             error,

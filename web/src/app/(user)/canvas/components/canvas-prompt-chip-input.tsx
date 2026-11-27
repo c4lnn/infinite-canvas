@@ -4,10 +4,9 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent, MouseEvent, PointerEvent } from "react";
 import { createPortal } from "react-dom";
 import { Image } from "antd";
-import { FileText, Image as ImageIcon, Music2, Video, Wrench } from "lucide-react";
+import { FileText, Image as ImageIcon, Music2, Video } from "lucide-react";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { useThemeStore } from "@/stores/use-theme-store";
-import type { CanvasAgentSkillSelection } from "../types";
 import type { CanvasResourceReference } from "../utils/canvas-resource-references";
 
 type CanvasPromptChipInputProps = {
@@ -17,9 +16,6 @@ type CanvasPromptChipInputProps = {
     onReferenceIdsChange?: (nodeIds: string[]) => void;
     onSubmit?: (value?: string, referenceIds?: string[]) => void;
     onPasteImage?: (file: File) => void;
-    pendingReferences?: CanvasResourceReference[];
-    skills?: CanvasAgentSkillSelection[];
-    onSkillRemove?: (id: string, source: CanvasAgentSkillSelection["source"]) => void;
     readOnly?: boolean;
     className?: string;
     style?: CSSProperties;
@@ -36,11 +32,9 @@ type PromptToken =
     | { type: "text"; value: string }
     | { type: "reference"; label: string };
 
-export function CanvasPromptChipInput({ value, references, onChange, onReferenceIdsChange, onSubmit, onPasteImage, pendingReferences, skills, onSkillRemove, readOnly, className, style, placeholder, placeholderClassName }: CanvasPromptChipInputProps) {
+export function CanvasPromptChipInput({ value, references, onChange, onReferenceIdsChange, onSubmit, onPasteImage, readOnly, className, style, placeholder, placeholderClassName }: CanvasPromptChipInputProps) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const editorRef = useRef<HTMLDivElement>(null);
-    const caretRangeRef = useRef<Range | null>(null);
-    const skillIconRef = useRef<SVGSVGElement>(null);
     const composingRef = useRef(false);
     const lastEmittedRef = useRef(value);
     const [mention, setMention] = useState<MentionState | null>(null);
@@ -62,7 +56,6 @@ export function CanvasPromptChipInput({ value, references, onChange, onReference
         if (!editor) return;
         if (document.activeElement === editor && value === lastEmittedRef.current) return;
         editor.textContent = "";
-        if (skillIconRef.current) skills?.forEach((skill) => editor.append(createSkillChip(skill, theme, skillIconRef.current!), document.createTextNode("\uFEFF")));
         tokens.forEach((token) => {
             if (token.type === "text") {
                 editor.append(document.createTextNode(token.value));
@@ -73,14 +66,7 @@ export function CanvasPromptChipInput({ value, references, onChange, onReference
             else editor.append(document.createTextNode(token.label));
         });
         lastEmittedRef.current = value;
-    }, [referenceByLabel, skills, theme, tokens, value]);
-
-    useLayoutEffect(() => {
-        const editor = editorRef.current;
-        if (!editor) return;
-        editor.querySelectorAll<HTMLElement>("[data-pending-reference='true']").forEach(removeReferenceChip);
-        pendingReferences?.forEach((reference) => appendReferenceChip(editor, reference, theme, setImagePreview, true, caretRangeRef.current));
-    }, [pendingReferences, theme]);
+    }, [referenceByLabel, theme, tokens, value]);
 
     const emitChange = (nextValue: string) => {
         lastEmittedRef.current = nextValue;
@@ -90,11 +76,8 @@ export function CanvasPromptChipInput({ value, references, onChange, onReference
 
     const commitPendingReferences = () => {
         const editor = editorRef.current;
-        const pendingChips = editor?.querySelectorAll<HTMLElement>("[data-pending-reference='true']");
-        pendingChips?.forEach((chip) => delete chip.dataset.pendingReference);
         const nextValue = editor ? serializePromptEditor(editor) : value;
         const referenceIds = editor ? referenceIdsFromEditor(editor) : [];
-        if (pendingChips?.length) emitChange(nextValue);
         return { value: nextValue, referenceIds };
     };
 
@@ -104,9 +87,6 @@ export function CanvasPromptChipInput({ value, references, onChange, onReference
     };
 
     const syncMention = () => {
-        const selection = window.getSelection();
-        const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
-        if (range?.collapsed && editorRef.current?.contains(range.startContainer)) caretRangeRef.current = range.cloneRange();
         const text = textBeforeCaret();
         const match = /@([^\s@]*)$/.exec(text);
         if (!match || !activeReferences.length) {
@@ -124,10 +104,6 @@ export function CanvasPromptChipInput({ value, references, onChange, onReference
         const editor = editorRef.current;
         if (!editor) return;
         if (isEmptyEditorPlaceholder(editor)) editor.replaceChildren();
-        const skillKeys = new Set(Array.from(editor.querySelectorAll<HTMLElement>("[data-skill-id]")).map((chip) => `${chip.dataset.skillSource}:${chip.dataset.skillId}`));
-        skills?.forEach((skill) => {
-            if (!skillKeys.has(`${skill.source}:${skill.id}`)) onSkillRemove?.(skill.id, skill.source);
-        });
         emitChange(serializePromptEditor(editor));
         syncMention();
     };
@@ -158,11 +134,10 @@ export function CanvasPromptChipInput({ value, references, onChange, onReference
         emitChange(serializePromptEditor(editor));
     };
 
-    const showPlaceholder = !value.trim() && !pendingReferences?.length && !skills?.length;
+    const showPlaceholder = !value.trim();
 
     return (
         <div className="relative w-full">
-            <Wrench ref={skillIconRef} className="hidden size-3.5 shrink-0" aria-hidden />
             {showPlaceholder && placeholder ? (
                 <div className={`pointer-events-none absolute left-3 top-2 text-sm leading-5 ${placeholderClassName || ""}`} style={{ color: theme.node.placeholder }}>
                     {placeholder}
@@ -450,68 +425,6 @@ function createReferenceChip(
     return wrapper;
 }
 
-function createSkillChip(skill: CanvasAgentSkillSelection, theme: (typeof canvasThemes)[keyof typeof canvasThemes], wrenchIcon: SVGSVGElement) {
-    const wrapper = document.createElement("span");
-    wrapper.contentEditable = "false";
-    wrapper.dataset.skillId = skill.id;
-    wrapper.dataset.skillSource = skill.source;
-    wrapper.className = "mx-px inline-flex h-6 max-w-48 items-center gap-1 overflow-hidden rounded-md border px-1.5 text-xs font-medium leading-none align-middle";
-    wrapper.style.background = theme.toolbar.panel;
-    wrapper.style.borderColor = theme.node.stroke;
-    wrapper.style.color = theme.node.text;
-    wrapper.title = skill.name;
-    const icon = wrenchIcon.cloneNode(true) as SVGSVGElement;
-    icon.classList.remove("hidden");
-    const text = document.createElement("span");
-    text.className = "block truncate";
-    text.textContent = skill.name;
-    wrapper.append(icon, text);
-    return wrapper;
-}
-
-function appendReferenceChip(
-    editor: HTMLElement,
-    reference: CanvasResourceReference,
-    theme: (typeof canvasThemes)[keyof typeof canvasThemes],
-    onImagePreview: (url: string) => void,
-    pending = false,
-    caret?: Range | null,
-) {
-    const chip = createReferenceChip(reference, theme, onImagePreview);
-    if (pending) chip.dataset.pendingReference = "true";
-    if (caret && editor.contains(caret.startContainer)) {
-        const trailingSpace = document.createTextNode(" ");
-        caret.insertNode(trailingSpace);
-        trailingSpace.before(" ", chip);
-        caret.setStartAfter(trailingSpace);
-        caret.collapse(true);
-        return;
-    }
-    let line = editor;
-    while (true) {
-        let last = line.lastChild;
-        while (last?.nodeType === Node.TEXT_NODE && !last.textContent) last = last.previousSibling;
-        if (last instanceof HTMLElement && (last.tagName === "DIV" || last.tagName === "P")) {
-            line = last;
-            continue;
-        }
-        if (last instanceof HTMLBRElement) last.remove();
-        break;
-    }
-    line.append(document.createTextNode(" "), chip, document.createTextNode(" "));
-    editor.scrollTop = editor.scrollHeight;
-}
-
-function removeReferenceChip(chip: HTMLElement) {
-    const parent = chip.parentElement;
-    const previousSibling = chip.previousSibling;
-    const nextSibling = chip.nextSibling;
-    if (previousSibling?.nodeType === Node.TEXT_NODE) previousSibling.textContent = (previousSibling.textContent || "").replace(/[ \u00A0]$/, "");
-    if (nextSibling?.nodeType === Node.TEXT_NODE) nextSibling.textContent = (nextSibling.textContent || "").replace(/^[ \u00A0]/, "");
-    chip.remove();
-    parent?.normalize();
-}
-
 function referenceIdsFromEditor(editor: HTMLElement) {
     return Array.from(new Set(Array.from(editor.querySelectorAll<HTMLElement>("[data-ref-node-id]")).map((chip) => chip.dataset.refNodeId).filter((id): id is string => Boolean(id))));
 }
@@ -537,7 +450,7 @@ function serializePromptNodes(nodes: NodeListOf<ChildNode>, state = { text: "", 
         const text = node.nodeType === Node.TEXT_NODE ? node.textContent || "" : element?.dataset.refLabel;
         const block = element?.tagName === "DIV" || element?.tagName === "P";
         const br = element?.tagName === "BR";
-        if (!text && !block && !br && !element?.dataset.skillId) {
+        if (!text && !block && !br) {
             if (element) serializePromptNodes(element.childNodes, state, group);
             return;
         }
@@ -616,7 +529,7 @@ function findReferenceSibling(node: Node, previous: boolean, includeSelf = false
     while (current && current.nodeType === Node.TEXT_NODE && !(current.textContent || "").trim()) {
         current = previous ? current.previousSibling : current.nextSibling;
     }
-    return current instanceof HTMLElement && (current.dataset.refLabel || current.dataset.skillId) ? current : null;
+    return current instanceof HTMLElement && current.dataset.refLabel ? current : null;
 }
 
 function textBeforeCaret() {

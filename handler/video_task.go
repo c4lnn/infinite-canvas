@@ -82,35 +82,17 @@ func proxyAIVideoTaskRequest(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		r = r.WithContext(requestContext)
 	}
-	channel, userChannelID, err := selectAIRequestChannel(user, modelName, r.Header.Get("X-Model-Channel-ID"), r.Header.Get(userModelChannelHeader), true)
+	channel, userChannelID, sub2apiKeyID, err := selectAIRequestChannelWithKey(user, modelName, r.Header.Get("X-Model-Channel-ID"), r.Header.Get(userModelChannelHeader), r.Header.Get(sub2APIKeyIDHeader), "/videos")
 	if err != nil {
 		log.Printf("AI video select channel failed: model=%s err=%v", modelName, err)
 		failAIChannelSelect(w, err, "AI 接口请求失败")
 		return
 	}
-	credits := 0.0
-	if userChannelID == "" {
-		credits, err = service.ModelCost(modelName, readAIRequestResolution(body, contentType))
-		if err != nil {
-			log.Printf("AI video read model cost failed: model=%s err=%v", modelName, err)
-			Fail(w, "AI 接口请求失败")
-			return
-		}
-		credits *= float64(readAIRequestCount(body, contentType, true))
-	}
-	if serveParameterTranslationVideo(w, r, body, channel, user, credits, startedAt) {
+	if serveParameterTranslationVideo(w, r, body, channel, user, startedAt) {
 		return
 	}
 	upstreamPath := resolveAIProxyPath(channel, modelName, "/videos")
-	if service.IsTokenDanceChannel(channel) {
-		prepared, _, prepareErr := prepareAIProtocolRequest(aiProtocolRequest{
-			mode: aiProtocolVideoRequest, body: body, contentType: contentType, modelName: modelName,
-			channel: channel, endpoint: "/videos", path: upstreamPath,
-		})
-		body, contentType, upstreamPath, err = prepared.body, prepared.contentType, prepared.path, prepareErr
-	} else {
-		body, contentType, err = normalizeVideoCreateBody(body, contentType, modelName, channel, upstreamPath)
-	}
+	body, contentType, err = normalizeVideoCreateBody(body, contentType, modelName, channel, upstreamPath)
 	if err != nil {
 		log.Printf("AI video normalize request failed: model=%s err=%v", modelName, err)
 		if service.IsAutoDLChannel(channel) {
@@ -120,7 +102,12 @@ func proxyAIVideoTaskRequest(w http.ResponseWriter, r *http.Request) {
 		Fail(w, "AI 接口请求失败")
 		return
 	}
-	request, err := http.NewRequestWithContext(taskContext, http.MethodPost, service.BuildModelChannelURL(channel, upstreamPath), bytes.NewReader(body))
+	targetURL := service.BuildModelChannelURL(channel, upstreamPath)
+	if !isTrustedChannelTargetURL(channel, targetURL) {
+		Fail(w, "目标地址不在允许的 Sub2API 网关范围内")
+		return
+	}
+	request, err := http.NewRequestWithContext(taskContext, http.MethodPost, targetURL, bytes.NewReader(body))
 	if err != nil {
 		log.Printf("AI video build request failed: url=%s err=%v", service.BuildModelChannelURL(channel, upstreamPath), err)
 		Fail(w, "AI 接口请求失败")
@@ -138,14 +125,7 @@ func proxyAIVideoTaskRequest(w http.ResponseWriter, r *http.Request) {
 		Channel:         channel,
 		UserID:          user.ID,
 		UserDisplayName: firstNonEmpty(user.DisplayName, user.Username),
-		Credits:         credits,
 		RequestBody:     summarizeAIRequest(body, contentType),
-	}
-	if credits > 0 {
-		if err := service.ConsumeUserCredits(user.ID, modelName, credits, upstreamPath); err != nil {
-			FailError(w, err)
-			return
-		}
 	}
 	payload, status, err := doAIRequest(request, channel)
 	if taskContext.Err() != nil {
@@ -153,36 +133,24 @@ func proxyAIVideoTaskRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		if credits > 0 {
-			refundVideoCredits(user.ID, modelName, credits, upstreamPath)
-		}
 		saveAIProxyLog(logContext, 0, "", err.Error())
 		Fail(w, "AI 接口请求失败")
 		return
 	}
 	if status >= http.StatusBadRequest {
 		message := readUpstreamAIErrorMessage(payload, status)
-		if credits > 0 {
-			refundVideoCredits(user.ID, modelName, credits, upstreamPath)
-		}
 		saveAIProxyLog(logContext, status, string(payload), strings.TrimSpace(string(payload)))
 		Fail(w, message)
 		return
 	}
 	transformed := transformVideoCreatePayload(payload, request, channel, modelName)
 	if message := readVideoCreateErrorMessage(payload, transformed, channel, modelName); message != "" {
-		if credits > 0 {
-			refundVideoCredits(user.ID, modelName, credits, upstreamPath)
-		}
 		saveAIProxyLog(logContext, status, string(payload), message)
 		Fail(w, message)
 		return
 	}
 	parsed := parseVideoTaskPayload(transformed, modelName)
 	if parsed.UpstreamTaskID == "" && parsed.UpstreamVideoID == "" {
-		if credits > 0 {
-			refundVideoCredits(user.ID, modelName, credits, upstreamPath)
-		}
 		saveAIProxyLog(logContext, status, string(transformed), "视频接口没有返回任务 ID")
 		Fail(w, "视频接口没有返回任务 ID")
 		return
@@ -193,6 +161,7 @@ func proxyAIVideoTaskRequest(w http.ResponseWriter, r *http.Request) {
 		Model:           modelName,
 		ChannelID:       channel.ID,
 		UserChannelID:   userChannelID,
+		Sub2APIKeyID:    sub2apiKeyID,
 		ChannelName:     channel.Name,
 		Source:          readVideoTaskSource(r),
 		SourceID:        readVideoTaskSourceID(r),
@@ -208,7 +177,6 @@ func proxyAIVideoTaskRequest(w http.ResponseWriter, r *http.Request) {
 		ErrorDetail:     parsed.ErrorDetail,
 		RequestBody:     logContext.RequestBody,
 		ResponseBody:    string(transformed),
-		Credits:         credits,
 	})
 	if err != nil {
 		log.Printf("save video task failed: model=%s err=%v", modelName, err)
@@ -267,11 +235,13 @@ func serveGeminiVideoTaskContent(w http.ResponseWriter, r *http.Request, id stri
 		return false
 	}
 	var channel model.ModelChannel
-	if strings.TrimSpace(task.UserChannelID) != "" {
-		channel, err = service.SelectUserLocalModelChannelForModel(task.UserID, task.Model, task.UserChannelID)
-	} else {
-		channel, err = service.SelectModelChannelForModel(task.Model, task.ChannelID, false)
+	subKeyID := task.Sub2APIKeyID
+	if subKeyID <= 0 {
+		if parsedKeyID, ok := service.ParseSub2APIKeyChannelID(firstNonEmpty(task.UserChannelID, task.ChannelID)); ok && strings.HasPrefix(task.UserChannelID+task.ChannelID, "sub2api-key:") {
+			subKeyID = parsedKeyID
+		}
 	}
+	channel, err = service.DecryptEnabledSub2APIKeyForTask(task.UserID, subKeyID)
 	translatedContent := task.ParameterTranslationSnapshot != "" && task.VideoURL == "" && service.IsCompletedVideoTaskStatus(task.Status)
 	if err != nil || (!service.IsGeminiChannel(channel) && !translatedContent) {
 		return false
@@ -289,8 +259,13 @@ func serveGeminiVideoTaskContent(w http.ResponseWriter, r *http.Request, id stri
 			Fail(w, "视频内容下载失败")
 			return true
 		}
-		service.SetModelChannelAuthHeader(request, channel)
-		response, err = service.HTTPClientForChannel(channel).Do(request)
+		// 严禁向非配置 Sub2API 网关地址转发用户 API Key。
+		if isTrustedChannelTargetURL(channel, task.VideoURL) {
+			service.SetModelChannelAuthHeader(request, channel)
+			response, err = service.HTTPClientForChannel(channel).Do(request)
+		} else {
+			response, err = service.SafeProxyHTTPClient().Do(request)
+		}
 	}
 	if err != nil {
 		Fail(w, "视频内容下载失败")
@@ -312,13 +287,17 @@ func serveGeminiVideoTaskContent(w http.ResponseWriter, r *http.Request, id stri
 func pollVideoTaskFromUpstream(ctx context.Context, task model.VideoTask) (service.VideoTaskPollUpdate, error) {
 	var channel model.ModelChannel
 	var err error
-	if strings.TrimSpace(task.UserChannelID) != "" {
-		channel, err = service.SelectUserLocalModelChannelForModel(task.UserID, task.Model, task.UserChannelID)
-	} else {
-		channel, err = service.SelectModelChannelForModel(task.Model, task.ChannelID, false)
+	subKeyID := task.Sub2APIKeyID
+	if subKeyID <= 0 && (strings.HasPrefix(task.UserChannelID, "sub2api-key:") || strings.HasPrefix(task.ChannelID, "sub2api-key:")) {
+		subKeyID, _ = service.ParseSub2APIKeyChannelID(firstNonEmpty(task.UserChannelID, task.ChannelID))
 	}
+	channel, err = service.DecryptEnabledSub2APIKeyForTask(task.UserID, subKeyID)
 	if err != nil {
-		return service.VideoTaskPollUpdate{}, err
+		return service.VideoTaskPollUpdate{
+			Status:      "failed",
+			Error:       err.Error(),
+			ErrorDetail: err.Error(),
+		}, nil
 	}
 	if task.ParameterTranslationSnapshot != "" {
 		update, err := service.PollParameterTranslationVideo(ctx, task, channel)
@@ -341,7 +320,12 @@ func pollVideoTaskFromUpstream(ctx context.Context, task model.VideoTask) (servi
 	}
 	endpoint := "/videos/" + pollID
 	upstreamPath := resolveAIProxyPath(channel, task.Model, endpoint)
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, resolveAIProxyURL(channel, task.Model, upstreamPath), nil)
+	pollURL := resolveAIProxyURL(channel, task.Model, upstreamPath)
+	if !isTrustedChannelTargetURL(channel, pollURL) {
+		msg := "凭据不可用：视频轮询地址不在允许的 Sub2API 网关范围内"
+		return service.VideoTaskPollUpdate{Status: "failed", Error: msg, ErrorDetail: msg}, nil
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, pollURL, nil)
 	if err != nil {
 		return service.VideoTaskPollUpdate{}, err
 	}
@@ -366,6 +350,11 @@ func pollVideoTaskFromUpstream(ctx context.Context, task model.VideoTask) (servi
 	}
 	if status >= http.StatusBadRequest {
 		message := readUpstreamAIErrorMessage(payload, status)
+		if status == http.StatusUnauthorized || status == http.StatusForbidden {
+			credMsg := "凭据不可用：Sub2API 网关拒绝原 API Key 认证（" + message + "）"
+			saveAIProxyLog(logContext, status, string(payload), credMsg)
+			return service.VideoTaskPollUpdate{Status: "failed", Error: credMsg, ErrorDetail: string(payload), ResponseBody: string(payload)}, nil
+		}
 		if status == http.StatusTooManyRequests {
 			return service.VideoTaskPollUpdate{Status: task.Status, ErrorDetail: message, ResponseBody: string(payload)}, nil
 		}
@@ -419,11 +408,6 @@ func doAIRequest(request *http.Request, channel model.ModelChannel) ([]byte, int
 	}
 	defer response.Body.Close()
 	payload, _ := io.ReadAll(io.LimitReader(response.Body, 1024*1024))
-	if response.StatusCode >= http.StatusBadRequest && service.IsTokenDanceChannel(channel) {
-		if message := service.TokenDanceRecoveryMessage(response.Header.Get("TokenDance-Recovery-Action")); message != "" {
-			payload, _ = json.Marshal(map[string]any{"error": map[string]any{"message": message}})
-		}
-	}
 	return payload, response.StatusCode, nil
 }
 
@@ -650,10 +634,4 @@ func findFirstHTTPURL(value any) string {
 		}
 	}
 	return ""
-}
-
-func refundVideoCredits(userID string, modelName string, credits float64, endpoint string) {
-	if err := service.RefundUserCredits(userID, modelName, credits, endpoint); err != nil {
-		log.Printf("AI video refund credits failed: user=%s model=%s credits=%g err=%v", userID, modelName, credits, err)
-	}
 }

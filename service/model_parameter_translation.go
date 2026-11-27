@@ -771,7 +771,7 @@ func (translation *ParameterTranslation) Send(ctx context.Context, kind string, 
 	if data != nil {
 		result.ResponseBody = string(payload)
 		if kind == "video" {
-			result.ResponseBody = string(workflowLogJSON(result.ResponseBody, ""))
+			result.ResponseBody = string(redactParameterTranslationLogJSON(result.ResponseBody))
 		}
 	}
 	if responseType == "text" {
@@ -886,7 +886,7 @@ func (translation *ParameterTranslation) Send(ctx context.Context, kind string, 
 	result.URLs = ParameterTranslationMediaURLs(value, kind, mimeType, 0)
 	if kind == "video" {
 		if len(result.URLs) > 0 && strings.HasPrefix(result.URLs[0], "data:video/") {
-			result.Body, result.ContentType, err = readWorkflowMedia(ctx, result.URLs[0], 0)
+			result.Body, result.ContentType, err = readParameterTranslationDataURL(result.URLs[0])
 			if err != nil {
 				return result, errors.New("接口返回的视频编码无效")
 			}
@@ -1031,4 +1031,58 @@ func replaceParameterTranslationValues(value any, replace func(string) string) a
 		}
 	}
 	return value
+}
+
+func redactParameterTranslationLogJSON(raw string) json.RawMessage {
+	var payload any
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&payload); err != nil {
+		lower := strings.ToLower(strings.TrimSpace(raw))
+		if strings.HasPrefix(lower, "data:") || strings.Contains(lower, "data:") && strings.Contains(lower, ";base64,") {
+			raw = "[redacted media data]"
+		} else {
+			raw = redactLargePlainLogText(raw)
+		}
+		encoded, _ := json.Marshal(raw)
+		return encoded
+	}
+	var redact func(any) any
+	redact = func(value any) any {
+		switch item := value.(type) {
+		case string:
+			lower := strings.ToLower(strings.TrimSpace(item))
+			if strings.HasPrefix(lower, "data:") || strings.Contains(lower, "data:") && strings.Contains(lower, ";base64,") {
+				return "[redacted media data]"
+			}
+			if isLargeLogString(item) {
+				return fmt.Sprintf("[redacted large string len=%d]", len(item))
+			}
+			return item
+		case map[string]any:
+			for key, child := range item {
+				item[key] = redact(child)
+			}
+		case []any:
+			for index, child := range item {
+				item[index] = redact(child)
+			}
+		}
+		return value
+	}
+	encoded, _ := json.Marshal(redact(payload))
+	return encoded
+}
+
+func readParameterTranslationDataURL(raw string) ([]byte, string, error) {
+	comma := strings.IndexByte(raw, ',')
+	if comma < 0 {
+		return nil, "", errors.New("素材 data URL 无效")
+	}
+	mimeType := strings.Split(strings.TrimPrefix(raw[:comma], "data:"), ";")[0]
+	data, err := base64.StdEncoding.DecodeString(raw[comma+1:])
+	if err != nil || len(data) == 0 {
+		return nil, "", errors.New("素材编码无效")
+	}
+	return data, mimeType, nil
 }

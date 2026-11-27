@@ -2,33 +2,15 @@ package repository
 
 import (
 	"github.com/tigerowo/infinite-canvas/model"
-	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
-func SaveFailedTranslatedVideoTask(task model.VideoTask, refundLog model.CreditLog) error {
+func SaveFailedVideoTask(task model.VideoTask) error {
 	db, err := DB()
 	if err != nil {
 		return err
 	}
-	return db.Transaction(func(tx *gorm.DB) error {
-		updated := tx.Model(&model.VideoTask{}).Where("id = ? AND status NOT IN ?", task.ID, []string{"completed", "failed", "cancelled", "canceled"}).Select("*").Omit("RequestBody", "ResponseBody", "WorkflowRef").Updates(&task)
-		if updated.Error != nil {
-			return updated.Error
-		}
-		if updated.RowsAffected == 0 || refundLog.Amount <= 0 {
-			return nil
-		}
-		user, found, err := refundUserCredits(tx, task.UserID, refundLog.Amount, refundLog.CreatedAt)
-		if err != nil {
-			return err
-		}
-		if !found {
-			return gorm.ErrRecordNotFound
-		}
-		refundLog.Balance = user.Credits
-		return tx.Create(&refundLog).Error
-	})
+	return db.Model(&model.VideoTask{}).Where("id = ? AND status NOT IN ?", task.ID, []string{"completed", "failed", "cancelled", "canceled"}).Select("*").Omit("RequestBody", "ResponseBody").Updates(&task).Error
 }
 
 func SaveVideoTask(task model.VideoTask) (model.VideoTask, error) {
@@ -130,7 +112,7 @@ func ListDueVideoTasks(limit int) ([]model.VideoTask, error) {
 		limit = 100
 	}
 	var tasks []model.VideoTask
-	err = db.Omit("RequestBody", "ResponseBody", "WorkflowRef").Where("status IN ?", []string{"queued", "in_progress", "processing", "running", "unknown"}).Where("(workflow_ref = '' OR workflow_ref IS NULL)").
+	err = db.Omit("RequestBody", "ResponseBody").Where("status IN ?", []string{"queued", "in_progress", "processing", "running", "unknown"}).
 		Order("created_at ASC").
 		Limit(limit).
 		Find(&tasks).Error

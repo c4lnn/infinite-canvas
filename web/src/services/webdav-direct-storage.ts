@@ -2,6 +2,7 @@
 
 import { nanoid } from "nanoid";
 
+import { BASE_PATH, withBasePath } from "@/constant/env";
 import type { UserWebDAVStorageProvider } from "@/services/image-storage";
 import { useConfigStore } from "@/stores/use-config-store";
 import { useUserStore } from "@/stores/use-user-store";
@@ -144,7 +145,7 @@ export async function directWebDAVMediaUrl(provider: UserWebDAVStorageProvider, 
     const config = { endpoint: provider.endpoint.replace(/\/+$/, ""), authorization: basicAuthorization(provider.username, provider.password) };
     mediaConfigs.set(configId, config);
     registration.active?.postMessage({ type: "webdav-media-config", id: configId, config });
-    return `/webdav-media/${encodeURIComponent(configId)}/${encodeURIComponent(objectKey)}`;
+    return withBasePath(`/webdav-media/${encodeURIComponent(configId)}/${encodeURIComponent(objectKey)}`);
 }
 
 async function directWebDAVFetch(provider: UserWebDAVStorageProvider, objectKey: string, init: RequestInit) {
@@ -242,7 +243,7 @@ async function ensureMediaServiceWorker() {
         });
         serviceWorkerMessagesReady = true;
     }
-    serviceWorkerPromise ||= navigator.serviceWorker.register("/webdav-media-sw.js", { scope: "/" }).then(async (registration) => {
+    serviceWorkerPromise ||= navigator.serviceWorker.register(withBasePath("/webdav-media-sw.js"), { scope: `${BASE_PATH}/` }).then(async (registration) => {
         await navigator.serviceWorker.ready;
         if (!navigator.serviceWorker.controller) {
             await new Promise<void>((resolve) => {

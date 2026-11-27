@@ -105,9 +105,6 @@ func prepareDirectAIRequest(input directAIRequestInput) (directAIRequestPlan, er
 		return directAIRequestPlan{}, err
 	}
 	body, contentType = prepared.body, prepared.contentType
-	if service.IsTokenDanceChannel(channel) {
-		upstreamPath = prepared.path
-	}
 
 	var translated any
 	if err := json.Unmarshal(body, &translated); err != nil {

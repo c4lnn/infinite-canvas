@@ -8,7 +8,7 @@ import { listCanvasProjects, saveCanvasProject, syncCanvasProjects } from "@/ser
 import { fetchUserConfig } from "@/services/api/user-config";
 import { useUserStore } from "@/stores/use-user-store";
 import type { CanvasBackgroundMode } from "@/lib/canvas-theme";
-import type { CanvasAgentConfig, CanvasAssistantSession, CanvasConnection, CanvasNodeData, CanvasPendingAgentRequest, ViewportTransform } from "../types";
+import type { CanvasConnection, CanvasNodeData, ViewportTransform } from "../types";
 
 export type CanvasSidePanelState = {
     open: boolean;
@@ -16,7 +16,6 @@ export type CanvasSidePanelState = {
 };
 
 export const DEFAULT_CANVAS_SIDE_PANEL: CanvasSidePanelState = { open: true, width: 280 };
-export const DEFAULT_CANVAS_AGENT_PANEL: CanvasSidePanelState = { open: false, width: 390 };
 
 export type CanvasProject = {
     id: string;
@@ -25,27 +24,21 @@ export type CanvasProject = {
     updatedAt: string;
     nodes: CanvasNodeData[];
     connections: CanvasConnection[];
-    chatSessions: CanvasAssistantSession[];
-    activeChatId: string | null;
-    agentConfig: CanvasAgentConfig | null;
-    autoTitlePending: boolean;
-    pendingAgentRequest?: CanvasPendingAgentRequest;
     backgroundMode: CanvasBackgroundMode;
     showImageInfo: boolean;
     viewport: ViewportTransform;
     sidePanel: CanvasSidePanelState;
-    agentPanel: CanvasSidePanelState;
 };
 
 type CanvasStore = {
     hydrated: boolean;
     projects: CanvasProject[];
-    createProject: (title?: string, options?: { agentConfig?: CanvasAgentConfig; pendingAgentRequest?: CanvasPendingAgentRequest }) => string;
+    createProject: (title?: string) => string;
     importProject: (project: Partial<CanvasProject>) => string;
     openProject: (id: string) => CanvasProject | null;
     renameProject: (id: string, title: string) => void;
     deleteProjects: (ids: string[]) => void;
-    updateProject: (id: string, patch: Partial<Pick<CanvasProject, "nodes" | "connections" | "chatSessions" | "activeChatId" | "agentConfig" | "autoTitlePending" | "backgroundMode" | "showImageInfo" | "viewport" | "sidePanel" | "agentPanel" | "pendingAgentRequest">>) => void;
+    updateProject: (id: string, patch: Partial<Pick<CanvasProject, "nodes" | "connections" | "backgroundMode" | "showImageInfo" | "viewport" | "sidePanel">>) => void;
     syncWithRemote: (token: string, syncEnabled: boolean) => Promise<void>;
     setSyncEnabled: (enabled: boolean) => void;
 };
@@ -61,15 +54,16 @@ const pendingProjectSaves = new Map<string, { token: string; project: CanvasProj
 const savingProjects = new Set<string>();
 
 function waitForUserStoreHydration() {
-    if (useUserStore.persist.hasHydrated()) return Promise.resolve();
+    if (useUserStore.getState().isReady) return Promise.resolve();
 
     return new Promise<void>((resolve) => {
         let unsubscribe = () => { };
-        unsubscribe = useUserStore.persist.onFinishHydration(() => {
+        unsubscribe = useUserStore.subscribe((state) => {
+            if (!state.isReady) return;
             unsubscribe();
             resolve();
         });
-        if (useUserStore.persist.hasHydrated()) {
+        if (useUserStore.getState().isReady) {
             unsubscribe();
             resolve();
         }
@@ -252,7 +246,7 @@ export const useCanvasStore = create<CanvasStore>()(
         (set, get) => ({
             hydrated: false,
             projects: [],
-            createProject: (title = "未命名画布", options) => {
+            createProject: (title = "未命名画布") => {
                 const now = new Date().toISOString();
                 const id = nanoid();
                 const project: CanvasProject = {
@@ -262,16 +256,10 @@ export const useCanvasStore = create<CanvasStore>()(
                     updatedAt: now,
                     nodes: [],
                     connections: [],
-                    chatSessions: [],
-                    activeChatId: null,
-                    agentConfig: options?.agentConfig || null,
-                    autoTitlePending: true,
-                    pendingAgentRequest: options?.pendingAgentRequest,
                     backgroundMode: "lines",
                     showImageInfo: false,
                     viewport: initialViewport,
                     sidePanel: DEFAULT_CANVAS_SIDE_PANEL,
-                    agentPanel: options?.pendingAgentRequest ? { ...DEFAULT_CANVAS_AGENT_PANEL, open: true } : DEFAULT_CANVAS_AGENT_PANEL,
                 };
                 set((state) => ({
                     projects: [project, ...state.projects],
@@ -288,15 +276,10 @@ export const useCanvasStore = create<CanvasStore>()(
                     updatedAt: now,
                     nodes: source.nodes || [],
                     connections: source.connections || [],
-                    chatSessions: (source.chatSessions || []).map((session) => ({ ...session, codexThreadId: undefined, codexServiceId: undefined })),
-                    activeChatId: source.activeChatId || null,
-                    agentConfig: source.agentConfig || null,
-                    autoTitlePending: false,
                     backgroundMode: source.backgroundMode || "lines",
                     showImageInfo: source.showImageInfo || false,
                     viewport: source.viewport || initialViewport,
                     sidePanel: source.sidePanel || DEFAULT_CANVAS_SIDE_PANEL,
-                    agentPanel: source.agentPanel || DEFAULT_CANVAS_AGENT_PANEL,
                 };
                 set((state) => ({
                     projects: [project, ...state.projects],
@@ -314,7 +297,6 @@ export const useCanvasStore = create<CanvasStore>()(
                 const nextProject = {
                     ...project,
                     title: title.trim() || project.title,
-                    autoTitlePending: false,
                     updatedAt: new Date().toISOString(),
                 };
                 set((state) => ({

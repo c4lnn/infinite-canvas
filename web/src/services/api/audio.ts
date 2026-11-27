@@ -1,12 +1,12 @@
 import axios from "axios";
 import { nanoid } from "nanoid";
+import { withBasePath } from "@/constant/env";
 import { executeParameterTranslation, findParameterTranslation, translationBody, translationHeaders, translationMediaAddress, type TranslationInput } from "./channel-parameter-translation";
 
 import { audioMimeType, isGlmTtsModel, normalizeAudioFormatValue, normalizeAudioSpeedValue, normalizeAudioVoiceValue, normalizeGlmTtsFormat, normalizeGlmTtsSpeed, normalizeGlmTtsVoice } from "@/lib/audio-generation";
 import { isAutoDLConfig } from "@/lib/autodl";
 import { isGrok2APITtsConfig, normalizeGrokTtsFormat, normalizeGrokTtsLanguage, normalizeGrokTtsSpeed, type GrokTtsVoice } from "@/lib/grok-tts";
 import { isMimoPresetTtsModel, isMimoTtsModel, isMimoVoiceCloneModel, isMimoVoiceDesignModel, normalizeMimoTtsFormat, normalizeMimoTtsVoice } from "@/lib/mimo-tts";
-import { modelChannelAttributionHeaders } from "@/lib/model-channel";
 import { geminiActionUrl, geminiDirectHeaders, geminiErrorMessage, isGeminiConfig, isGeminiTtsModel } from "@/lib/gemini";
 import { geminiPcmBase64ToWav, normalizeGeminiTtsVoice } from "@/lib/gemini-tts";
 import { isMiniMaxTtsConfig, normalizeMiniMaxTtsFormat, normalizeMiniMaxTtsSpeed, normalizeMiniMaxTtsVoice, type MiniMaxTtsVoice } from "@/lib/minimax-tts";
@@ -15,7 +15,6 @@ import { autoSyncToCloud } from "@/services/image-storage";
 import { buildApiUrl, channelIdForActiveModel, channelProtocolForConfig, localChannelForActiveModel, type AiConfig } from "@/stores/use-config-store";
 import { useUserStore } from "@/stores/use-user-store";
 import type { ReferenceAudio } from "@/types/media";
-import { tokenDanceGatewayURL } from "./protocols/tokendance";
 
 export type CanvasAudioTask = {
     id: string;
@@ -49,7 +48,7 @@ function usesAccountProxy(config: AiConfig) {
 }
 
 function aiApiUrl(config: AiConfig, path: string) {
-    if (usesAccountProxy(config)) return `/api/v1${path}`;
+    if (usesAccountProxy(config)) return withBasePath(`/api/v1${path}`);
     const channel = localChannelForActiveModel(config);
     return buildApiUrl(channel?.baseUrl || config.baseUrl, path);
 }
@@ -73,7 +72,6 @@ function aiHeaders(config: AiConfig) {
     if (isGeminiConfig(config)) return geminiDirectHeaders(config);
     return {
         Authorization: `Bearer ${localChannelForActiveModel(config)?.apiKey || config.apiKey}`,
-        ...modelChannelAttributionHeaders(channelProtocolForConfig(config)),
         "Content-Type": "application/json",
     };
 }
@@ -99,7 +97,7 @@ export function fetchMiniMaxTtsVoices(config: AiConfig, model: string) {
     const requestConfig = { ...config, model, audioModel: model };
     const proxy = usesAccountProxy(requestConfig);
     const channel = localChannelForActiveModel(requestConfig);
-    const url = proxy ? "/api/v1/tts/voices" : buildApiUrl(channel?.baseUrl || config.baseUrl, "/get_voice");
+    const url = proxy ? withBasePath("/api/v1/tts/voices") : buildApiUrl(channel?.baseUrl || config.baseUrl, "/get_voice");
     const requestKey = `${url}|${channelIdForActiveModel(requestConfig)}|${model}`;
     const existing = miniMaxTtsVoiceRequests.get(requestKey);
     if (existing) return existing;
@@ -136,7 +134,7 @@ export async function requestAudioGeneration(config: AiConfig, prompt: string, r
             const body = usesAccountProxy(config) ? { model, ...nativeBody } : nativeBody;
             const channel = localChannelForActiveModel(config);
             const response = await axios.post<GeminiAudioResponse>(
-                usesAccountProxy(config) ? "/api/v1/audio/speech" : geminiActionUrl(channel?.baseUrl || config.baseUrl, model, "generateContent"),
+                usesAccountProxy(config) ? withBasePath("/api/v1/audio/speech") : geminiActionUrl(channel?.baseUrl || config.baseUrl, model, "generateContent"),
                 body,
                 { headers: usesAccountProxy(config) ? { ...aiHeaders(config), ...(signal ? { "X-Canvas-Node-Request": "true" } : {}) } : geminiDirectHeaders(config), signal },
             );
@@ -148,9 +146,7 @@ export async function requestAudioGeneration(config: AiConfig, prompt: string, r
             const requestConfig = { ...config, model, audioModel: model };
             const channel = localChannelForActiveModel(requestConfig);
             const baseUrl = channel?.baseUrl || config.baseUrl;
-            const url = channelProtocolForConfig(requestConfig) === "tokendance"
-                ? tokenDanceGatewayURL(baseUrl, "/minimax/v1/t2a_v2")
-                : buildApiUrl(baseUrl, "/t2a_v2");
+            const url = buildApiUrl(baseUrl, "/t2a_v2");
             const response = await axios.post<MiniMaxAudioResponse>(
                 url,
                 {
@@ -247,7 +243,7 @@ export async function createCanvasAudioTask(config: AiConfig, prompt: string, op
     };
     options.signal?.throwIfAborted();
     options.onServerTask?.();
-    const response = await fetch("/api/v1/canvas/audio-tasks", request);
+    const response = await fetch(withBasePath("/api/v1/canvas/audio-tasks"), request);
     if (!response.ok) throw new Error(await readFetchError(response, "音频任务创建失败"));
     const payload = (await response.json()) as { code?: number; msg?: string; data?: CanvasAudioTask };
     if (payload.code !== 0 || !payload.data) throw new Error(payload.msg || "音频任务创建失败");
@@ -287,7 +283,7 @@ async function audioTranslationInput(config: AiConfig, model: string, prompt: st
 export async function pollCanvasAudioTaskStatus(taskId: string, signal?: AbortSignal): Promise<CanvasAudioTask> {
     const token = useUserStore.getState().token;
     if (!token) throw new Error("请先登录后再使用云端渠道");
-    const response = await fetch(`/api/v1/canvas/audio-tasks/${encodeURIComponent(taskId)}`, {
+    const response = await fetch(withBasePath(`/api/v1/canvas/audio-tasks/${encodeURIComponent(taskId)}`), {
         signal,
         headers: { Authorization: `Bearer ${token}` },
     });

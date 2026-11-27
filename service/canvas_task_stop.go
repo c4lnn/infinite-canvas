@@ -52,7 +52,7 @@ func CanvasTaskContext(kind, userID, id string) (context.Context, func(), error)
 	return ctx, cleanup, err
 }
 
-func StopCanvasTask(userID, kind, id string, workflow bool, source string) (bool, error) {
+func StopCanvasTask(userID, kind, id string, source string) (bool, error) {
 	source = strings.TrimSpace(source)
 	if source == "" {
 		source = "canvas"
@@ -69,22 +69,17 @@ func StopCanvasTask(userID, kind, id string, workflow bool, source string) (bool
 		return false, err
 	}
 	current := time.Now().UTC()
-	if workflow {
-		id = workflowTaskID(userID, kind, id)
-	} else if kind == "video" && strings.HasPrefix(id, "client_video_task_") {
+	if kind == "video" && strings.HasPrefix(id, "client_video_task_") {
 		stamp := current.Format(time.RFC3339Nano)
 		task = &model.VideoTask{ID: id, UserID: userID, Source: source, Status: "cancelled", CreatedAt: stamp, UpdatedAt: stamp, CompletedAt: stamp}
 	}
-	stopped, comfyCleanup, err := repository.StopCanvasTask(userID, id, source, task, current)
+	stopped, err := repository.StopCanvasTask(userID, id, source, task, current)
 	if err != nil {
 		return false, err
 	}
 	if stopped {
 		if run, ok := canvasTaskRuns.Load(kind + ":" + userID + ":" + id); ok {
 			run.(*canvasTaskRun).cancel()
-		}
-		if comfyCleanup {
-			WakeComfyBridgePoller()
 		}
 	}
 	return stopped, nil

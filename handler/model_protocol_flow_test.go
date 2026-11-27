@@ -2,8 +2,13 @@ package handler
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"io"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -34,7 +39,11 @@ func TestModelProtocolChannelFlow(t *testing.T) {
 		return
 	}
 	previousConfig := config.Cfg
-	config.Cfg = config.Config{StorageDriver: "sqlite", DatabaseDSN: ":memory:", AILogDir: t.TempDir()}
+	cfg := config.Config{StorageDriver: "sqlite", DatabaseDSN: ":memory:", AILogDir: t.TempDir(), Sub2APIBaseURL: "https://sub2api.invalid", Port: "8080", BasePath: "/studio", Sub2APIGatewayBaseURL: "https://upstream.invalid", Sub2APICredentialKey: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", JWTSecret: "test-secret", JWTExpireHours: 24}
+	if err := config.Validate(&cfg); err != nil {
+		t.Fatal(err)
+	}
+	config.Cfg = cfg
 	blockProtocolNetwork(t)
 	t.Cleanup(func() { config.Cfg = previousConfig })
 	db, err := repository.DB()
@@ -55,46 +64,28 @@ func TestModelProtocolChannelFlow(t *testing.T) {
 	// Representative channel contracts; model variants and precedence have separate fixtures.
 	tests := []struct {
 		name, protocol, modelName, endpoint, body, path, wantBody, payload, pollPath, pollPayload, wantResponse, message string
-		local                                                                                                            bool
 	}{
 		{name: "Gemini nonstream", protocol: "gemini", modelName: "gemini-text", endpoint: "/chat/completions", body: `{"model":"gemini-text","stream":false,"contents":[]}`, path: "/v1beta/models/gemini-text:generateContent", wantBody: `{"contents":[]}`, payload: `{"candidates":[]}`},
 		{name: "Gemini stream", protocol: "gemini", modelName: "gemini-text", endpoint: "/chat/completions", body: `{"model":"gemini-text","stream":true,"contents":[]}`, path: "/v1beta/models/gemini-text:streamGenerateContent?alt=sse", wantBody: `{"contents":[]}`, payload: `{"candidates":[]}`},
-		{name: "MiMo audio", protocol: "mimo", modelName: "mimo-v2.5-tts", endpoint: "/audio/speech", body: `{"model":"mimo-v2.5-tts","input":" hello "}`, path: "/v1/chat/completions", wantBody: `{"model":"mimo-v2.5-tts","messages":[{"role":"assistant","content":"hello"}],"audio":{"format":"wav","voice":"冰糖"}}`, payload: `{"choices":[{"message":{"audio":{"data":"AQID"}}}]}`, wantResponse: "\x01\x02\x03"},
-		{name: "MiniMax audio", protocol: "minimax", modelName: "speech-2.8-hd", endpoint: "/audio/speech", body: `{"model":"speech-2.8-hd","input":"你好","voice":"female-yujie","response_format":"mp3","speed":1}`, path: "/v1/t2a_v2", wantBody: `{"model":"speech-2.8-hd","text":"你好","stream":false,"output_format":"hex","voice_setting":{"voice_id":"female-yujie","speed":1,"vol":1,"pitch":0},"audio_setting":{"sample_rate":32000,"bitrate":128000,"format":"mp3","channel":1}}`, payload: `{"data":{"audio":"010203"},"base_resp":{"status_code":0}}`, wantResponse: "\x01\x02\x03"},
-		{name: "APIMart edit create and poll", protocol: "apimart", endpoint: "/images/edits", body: `{"model":"future-model","prompt":"scene"}`, path: "/v1/images/generations", payload: `{"code":200,"data":[{"task_id":"upstream-job","status":"submitted"}]}`, pollPath: "/v1/tasks/upstream-job?language=zh", pollPayload: `{"code":200,"data":{"id":"upstream-job","status":"completed","result":{"images":[{"url":"https://media.invalid/image"}]}}}`, wantResponse: `{"data":[{"url":"https://media.invalid/image"}]}`},
-		{name: "KIE Grok client tasks", protocol: "kie", modelName: "grok-imagine-image-2-0/text-to-image", endpoint: "/images/generations", body: `{"model":"grok-imagine-image-2-0/text-to-image","prompt":"scene"}`, path: "/v1/client/tasks", wantBody: `{"model":"grok-imagine-image-2-0/text-to-image","input":{"prompt":"scene"}}`, payload: `{"code":200,"data":{"taskId":"upstream-job"}}`, pollPath: "/v1/jobs/recordInfo?taskId=upstream-job", pollPayload: `{"code":200,"data":{"taskId":"upstream-job","state":"success","resultJson":{"resultUrls":["https://media.invalid/image"]}}}`, wantResponse: `{"data":[{"url":"https://media.invalid/image"}]}`},
-		{name: "KIE video create", protocol: "kie", endpoint: "/videos", body: `{"model":"future-model","prompt":"scene","seconds":7}`, path: "/v1/jobs/createTask", wantBody: `{"model":"future-model","input":{"prompt":"scene","duration":7}}`, payload: `{"code":200,"data":{"taskId":"upstream-job"}}`, local: true, pollPath: "/v1/jobs/recordInfo?taskId=upstream-job", pollPayload: `{"code":200,"data":{"taskId":"upstream-job","state":"success","resultJson":{"resultUrls":["https://media.invalid/video"]}}}`},
-		{name: "APIMart video create", protocol: "apimart", endpoint: "/videos", body: `{"model":"future-model","prompt":"scene","seconds":"7s"}`, path: "/v1/videos/generations", wantBody: `{"model":"future-model","prompt":"scene","duration":7}`, payload: `{"code":200,"data":[{"task_id":"upstream-job","status":"submitted"}]}`, pollPath: "/v1/tasks/upstream-job?language=zh", pollPayload: `{"code":200,"data":{"id":"upstream-job","status":"completed","result":{"videos":[{"url":"https://media.invalid/video"}]}}}`},
-		{name: "MiniMax video create", protocol: "minimax", modelName: "MiniMax-H3", endpoint: "/videos", body: `{"model":"MiniMax-H3","prompt":"scene"}`, path: "/v2/video_generation", payload: `{"task_id":"upstream-job","status":"processing"}`, pollPath: "/v2/query/video_generation/upstream-job", pollPayload: `{"task":{"id":"upstream-job","status":"success","content":{"url":"https://media.invalid/video"}}}`},
 		{name: "Grok video create", protocol: "grok2api", modelName: "grok-imagine-video", endpoint: "/videos", body: `{"model":"grok-imagine-video","prompt":"scene"}`, path: "/v1/videos/generations", payload: `{"id":"upstream-job","status":"processing"}`},
 		{name: "CogVideoX3 create", modelName: "cogvideox-3", endpoint: "/videos", body: `{"model":"cogvideox-3","prompt":"scene"}`, path: "/v1/videos/generations", payload: `{"id":"upstream-job","status":"processing"}`},
-		{name: "Ark Seedance create", protocol: "ark", modelName: "doubao-seedance-2", endpoint: "/videos", body: `{"model":"doubao-seedance-2","prompt":"scene"}`, path: "/v1/contents/generations/tasks", wantBody: `{"model":"doubao-seedance-2","content":[{"type":"text","text":"scene"}]}`, payload: `{"id":"upstream-job","status":"processing"}`},
 		{name: "Gemini video error response", protocol: "gemini", modelName: "veo", endpoint: "/videos", body: `{"model":"veo","contents":[]}`, path: "/v1beta/models/veo:predictLongRunning", wantBody: `{"contents":[]}`, payload: `{"name":"operations/job"}`, message: `{"message":""}`},
-		{name: "KIE business error response", protocol: "kie", endpoint: "/videos", path: "/v1/jobs/createTask", wantBody: `{"model":"future-model","input":{}}`, payload: `{"code":400,"msg":"rejected"}`, message: "rejected"},
 		{name: "OpenAI chat", protocol: "openai", endpoint: "/chat/completions", body: `{"model":"future-model","messages":[]}`, path: "/v1/chat/completions", payload: `{"choices":[]}`},
 		{name: "OpenAI video", protocol: "openai", endpoint: "/videos", body: `{"model":"future-model","prompt":"scene"}`, path: "/v1/videos", payload: `{"id":"upstream-job","status":"processing"}`},
 	}
-	for _, test := range tests {
+	platforms := map[string]string{"openai": "openai", "gemini": "gemini", "grok2api": "grok"}
+	for index, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			test.protocol = firstNonEmpty(test.protocol, "openai")
 			test.modelName = firstNonEmpty(test.modelName, "future-model")
 			test.body = firstNonEmpty(test.body, `{"model":"future-model"}`)
 			test.wantBody = firstNonEmpty(test.wantBody, test.body)
-			channel := model.ModelChannel{ID: "channel", Name: "fixture", Protocol: test.protocol, BaseURL: "https://upstream.invalid", APIKey: "remote-key", Models: []string{test.modelName}, Enabled: true, Weight: 1}
-			if _, err := repository.SaveSettings(model.Settings{Private: model.PrivateSetting{Channels: []model.ModelChannel{channel}}}, "fixture"); err != nil {
+			keyID := int64(index + 1)
+			channel := model.ModelChannel{ID: service.FormatSub2APIKeyChannelID(keyID), BaseURL: "https://upstream.invalid"}
+			key, localID := "remote-key", channel.ID
+			record := model.UserSub2APIKey{UserID: user.ID, KeyID: keyID, Name: "fixture", Platform: platforms[test.protocol], UpstreamStatus: "active", Enabled: true, ModelsJSON: `["` + test.modelName + `"]`, Ciphertext: sealFixtureKey(t, user.ID, keyID, key)}
+			if err := db.Save(&record).Error; err != nil {
 				t.Fatal(err)
-			}
-			key, localID := channel.APIKey, ""
-			if test.local {
-				key, localID = "local-key", channel.ID
-				channel.APIKey = key
-				body, err := json.Marshal(map[string]any{"localChannels": []model.ModelChannel{channel}})
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := db.Save(&model.UserConfig{UserID: user.ID, ModelConfig: string(body)}).Error; err != nil {
-					t.Fatal(err)
-				}
 			}
 			calls, closed, wantCalls := 0, 0, 1
 			if test.pollPath != "" {
@@ -125,8 +116,7 @@ func TestModelProtocolChannelFlow(t *testing.T) {
 			taskID := "client_video_task_" + test.name
 			request := httptest.NewRequest(http.MethodPost, test.endpoint, strings.NewReader(test.body))
 			request.Header.Set("Content-Type", "application/json")
-			request.Header.Set("X-Model-Channel-ID", channel.ID)
-			request.Header.Set(userModelChannelHeader, localID)
+			request.Header.Set(sub2APIKeyIDHeader, channel.ID)
 			request.Header.Set("X-Client-Video-Task-ID", taskID)
 			request = request.WithContext(service.WithUser(request.Context(), model.PublicUser(user)))
 			writer := httptest.NewRecorder()
@@ -185,4 +175,22 @@ func TestModelProtocolChannelFlow(t *testing.T) {
 			}
 		})
 	}
+}
+
+func sealFixtureKey(t *testing.T, userID string, keyID int64, plaintext string) string {
+	t.Helper()
+	block, err := aes.NewCipher(config.Cfg.CredentialKeyBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		t.Fatal(err)
+	}
+	sealed := gcm.Seal(nonce, nonce, []byte(plaintext), []byte(fmt.Sprintf("%s:%d", userID, keyID)))
+	return base64.RawStdEncoding.EncodeToString(sealed)
 }

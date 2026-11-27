@@ -1,58 +1,17 @@
 package service
 
 import (
-	"net/http"
-	"net/http/httptest"
-	"reflect"
-	"strings"
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
 	"testing"
+	"time"
 
+	"github.com/tigerowo/infinite-canvas/config"
 	"github.com/tigerowo/infinite-canvas/model"
+	"github.com/tigerowo/infinite-canvas/repository"
 )
-
-func TestFetchAdminChannelModelsParsesOpenAIModels(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/models" {
-			t.Fatalf("unexpected path: %s", r.URL.Path)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":[{"id":"z-model"},{"id":"a-model"},{"id":""}]}`))
-	}))
-	defer server.Close()
-
-	models, err := fetchAdminChannelModels(model.ModelChannel{
-		BaseURL: server.URL,
-		APIKey:  "test-key",
-	})
-	if err != nil {
-		t.Fatalf("fetchAdminChannelModels returned error: %v", err)
-	}
-	if want := []string{"a-model", "z-model"}; !reflect.DeepEqual(models, want) {
-		t.Fatalf("models = %#v, want %#v", models, want)
-	}
-}
-
-func TestFetchAdminChannelModelsReportsArkPlanModelsUnsupported(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/plan/v3/models" {
-			t.Fatalf("unexpected path: %s", r.URL.Path)
-		}
-		http.NotFound(w, r)
-	}))
-	defer server.Close()
-
-	_, err := fetchAdminChannelModels(model.ModelChannel{
-		Protocol: "ark",
-		BaseURL: server.URL + "/api/plan/v3/contents/generations/tasks",
-		APIKey:  "test-key",
-	})
-	if err == nil {
-		t.Fatal("expected unsupported /models error")
-	}
-	if !strings.Contains(err.Error(), "Agent Plan 未提供 OpenAI /models") {
-		t.Fatalf("error = %q", err.Error())
-	}
-}
 
 func TestBuildModelChannelURLNormalizesArkPlanTaskPath(t *testing.T) {
 	got := BuildModelChannelURL(model.ModelChannel{BaseURL: "https://ark.cn-beijing.volces.com/api/plan/v3/contents/generations/tasks?debug=1"}, "/models")
@@ -79,5 +38,91 @@ func TestBuildModelChannelURLZhipuV4(t *testing.T) {
 		if got != tt.want {
 			t.Fatalf("BuildModelChannelURL(%q, %q) = %q, want %q", tt.baseURL, tt.path, got, tt.want)
 		}
+	}
+}
+
+func TestSettingsDropLegacyWorkflowChannelsAndPrompts(t *testing.T) {
+	const marker = "SETTINGS_NO_WORKFLOW_CHILD"
+	if os.Getenv(marker) != "1" {
+		ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSettingsDropLegacyWorkflowChannelsAndPrompts$", "-test.timeout=30s", "-test.v")
+		cmd.Env = append(os.Environ(), marker+"=1")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("isolated settings test: %v\n%s", err, output)
+		}
+		return
+	}
+	config.Cfg = config.Config{StorageDriver: "sqlite", DatabaseDSN: ":memory:"}
+	db, err := repository.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	connection, _ := db.DB()
+	connection.SetMaxOpenConns(1)
+	defer connection.Close()
+
+	var payload model.Settings
+	raw := []byte(`{
+		"public": {
+			"modelChannel": {
+				"availableWorkflows": ["system|runninghub|rh|workflow|wf-1"],
+				"channels": [{"id": "rh", "protocol": "runninghub"}],
+				"systemPrompts": {
+					"image": "image-rule",
+					"video": "video-rule",
+					"text": "text-rule",
+					"workflow": "legacy-workflow",
+					"workflowAgent": "legacy-agent"
+				}
+			}
+		},
+		"private": {
+			"channels": [{"id": "rh", "protocol": "runninghub", "apiKey": "secret"}]
+		}
+	}`)
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := SaveSettings(payload); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+
+	admin, err := AdminSettings()
+	if err != nil {
+		t.Fatalf("AdminSettings: %v", err)
+	}
+	public, err := PublicSettings()
+	if err != nil {
+		t.Fatalf("PublicSettings: %v", err)
+	}
+	if public.ModelChannel.SystemPrompts.Image != "image-rule" ||
+		public.ModelChannel.SystemPrompts.Video != "video-rule" ||
+		public.ModelChannel.SystemPrompts.Text != "text-rule" {
+		t.Fatalf("unexpected system prompts: %+v", public.ModelChannel.SystemPrompts)
+	}
+
+	encodedPublic, _ := json.Marshal(public)
+	var publicMap map[string]any
+	_ = json.Unmarshal(encodedPublic, &publicMap)
+	mc := publicMap["modelChannel"].(map[string]any)
+	for _, forbidden := range []string{"availableWorkflows", "channels"} {
+		if _, exists := mc[forbidden]; exists {
+			t.Fatalf("public.modelChannel must not expose %q: %s", forbidden, encodedPublic)
+		}
+	}
+	prompts := mc["systemPrompts"].(map[string]any)
+	for _, forbidden := range []string{"workflow", "workflowAgent"} {
+		if _, exists := prompts[forbidden]; exists {
+			t.Fatalf("public.modelChannel.systemPrompts must not expose %q: %s", forbidden, encodedPublic)
+		}
+	}
+
+	encodedAdmin, _ := json.Marshal(admin)
+	var adminMap map[string]any
+	_ = json.Unmarshal(encodedAdmin, &adminMap)
+	privateMap := adminMap["private"].(map[string]any)
+	if _, exists := privateMap["channels"]; exists {
+		t.Fatalf("admin.private must not expose channels: %s", encodedAdmin)
 	}
 }

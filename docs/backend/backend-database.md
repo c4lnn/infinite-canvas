@@ -22,10 +22,9 @@ description: 当前后端主要数据表与字段说明
 当前启动时执行 `AutoMigrate`，自动维护以下表：
 
 - `users`
-- `credit_logs`
+- `user_sub2api_keys`
+- `user_sub2api_states`
 - `prompts`
-- `agent_skills`
-- `agent_skill_files`
 - `assets`
 - `settings`
 - `video_tasks`
@@ -33,8 +32,6 @@ description: 当前后端主要数据表与字段说明
 - `image_generation_logs`
 - `canvas_image_tasks`
 - `canvas_audio_tasks`
-- `comfy_bridges`
-- `comfy_bridge_requests`
 - `canvas_projects`
 - `user_configs`
 - `storage_objects`
@@ -43,24 +40,53 @@ description: 当前后端主要数据表与字段说明
 
 ### users
 
-系统用户表。用户基础信息、角色、算力点余额和第三方登录标识放在该表中。
+系统用户表。由同源 Sub2API 登录会话自动映射建立（`sub2api:<id>`），保存展示资料、同步角色和启禁状态。
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `id` | string | 主键 |
-| `username` | string | 用户名，最长 64 个字符，唯一索引 |
-| `password` | string | 密码哈希 |
+| `id` | string | 主键，格式为 `sub2api:<id>` |
+| `username` | string | 用户唯一标识，最长 64 个字符，唯一索引 |
 | `email` | string | 邮箱 |
 | `display_name` | string | 昵称 |
 | `avatar_url` | string | 头像地址 |
-| `role` | string | 角色：`user`、`admin` |
-| `credits` | decimal(20,2) | 算力点余额 |
-| `github_id` | string | GitHub 用户 ID |
-| `linux_do_id` | string | Linux.do 用户 ID |
-| `wechat_id` | string | 微信用户 ID |
+| `role` | string | 角色：`user`、`admin`（随 Sub2API `role == "admin"` 自动同步） |
 | `status` | string | 用户状态：`active`、`ban` |
 | `last_login_at` | string | 最近登录时间 |
-| `extra` | json | 扩展信息，第三方资料按平台命名空间保存，如 `linuxDo` |
+| `extra` | json | 扩展信息 |
+| `created_at` | string | 创建时间 |
+| `updated_at` | string | 更新时间 |
+
+### user_sub2api_keys
+
+用户 Sub2API API Key 同步与加密凭据表。联合主键为 `(user_id, key_id)`；浏览器只读取脱敏元数据，仅在 `enabled=true` 时通过部署密钥（AES-256-GCM，AAD 绑定 `user_id:key_id`）保存加密凭据，停用或上游删除时立即清空密文。
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `user_id` | string | 所属本地用户 ID（`sub2api:<id>`），联合主键 |
+| `key_id` | int64 | Sub2API API Key 数字 ID，联合主键 |
+| `name` | string | Key 名称 |
+| `group_id` | int64 | 绑定分组 ID |
+| `group_name` | string | 绑定分组名称 |
+| `platform` | string | 分组平台标识（如 `openai`、`gemini`、`grok`、`anthropic` 等） |
+| `upstream_status` | string | 上游可用状态（`active`、`disabled`、`expired`、`quota_exhausted`、`group_disabled`） |
+| `enabled` | boolean | 是否已在画布确认启用 |
+| `ciphertext` | text | 已启用 Key 的 AES-256-GCM 密文；未启用时为空字符串，不参与 JSON 序列化 |
+| `models_json` | text | 最近一次从固定网关 `GET /v1/models` 成功同步的模型 ID JSON 数组 |
+| `last_synced_at` | string | 最近一次模型同步成功时间 |
+| `sync_stale` | boolean | 最近一次刷新失败但保留了历史成功模型列表时为 `true` |
+| `sync_error` | text | 最近一次模型同步错误说明 |
+| `created_at` | string | 创建时间 |
+| `updated_at` | string | 更新时间 |
+
+### user_sub2api_states
+
+用户级 Sub2API 模型同步版本号与四类能力默认 `{ keyId, model }` 配置表。
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `user_id` | string | 用户 ID，主键 |
+| `sync_revision` | int64 | 单调递增同步修订号，用于丢弃乱序返回的旧并发同步结果 |
+| `defaults_json` | text | `image`、`video`、`text`、`audio` 四类能力的默认 `{ keyId, model, reselectRequired, invalidReason }` JSON |
 | `created_at` | string | 创建时间 |
 | `updated_at` | string | 更新时间 |
 
@@ -71,7 +97,7 @@ description: 当前后端主要数据表与字段说明
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `user_id` | string | 用户 ID，主键 |
-| `model_config` | 大文本 | 模型与偏好配置 JSON，个人工作流的 `workflowChannels` 完整条目也暂存在这里；S3/R2 和 WebDAV 的自动同步开关分别为 `syncStorageConfig`、`syncWebDAVStorageConfig` |
+| `model_config` | 大文本 | 模型与偏好配置 JSON；S3/R2 和 WebDAV 的自动同步开关分别为 `syncStorageConfig`、`syncWebDAVStorageConfig` |
 | `storage_provider` | text | 用户存储配置 JSON，内部结构为 `{ "s3": {...}, "webdav": {...} }`，两类配置可保留但不能同时启用 |
 | `image_history` | text | 用户图片历史同步数据 |
 | `asset_data` | text | 用户素材同步数据 |
@@ -119,43 +145,6 @@ S3/R2 与 WebDAV 共用的媒体文件索引表，不保存画布、素材列表
 
 `github_url` 仅用于接口返回，不写入数据库。
 
-### agent_skills
-
-画布 Agent 可选择 Skill 表。系统预设与登录用户上传的 Skill 使用同一张表，通过来源和所有者隔离；未登录用户的 Skill 只保存在浏览器 `localforage`，不写入该表。
-
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `id` | string | 主键 |
-| `owner_user_id` | string | 用户 Skill 的所有者 ID；系统预设为空 |
-| `source` | string | 来源：`system`、`user` |
-| `name` | string | Skill 名称 |
-| `description` | string | Skill 简介 |
-| `cover_url` | text | Skill 封面图片地址 |
-| `cover_storage_key` | string | 现有图片存储系统中的对象标识；直接填写图片链接时为空 |
-| `content` | text | 完整 Markdown 或文本内容，最多 20000 字 |
-| `enabled` | boolean | 是否启用；停用的系统预设不向画布返回 |
-| `sort` | number | 系统预设排序值 |
-| `created_at` | string | 创建时间 |
-| `updated_at` | string | 更新时间 |
-
-用户接口只能读写和删除当前账号自己的 `source=user` 记录；管理员 Skill 页面只维护 `source=system` 记录。Skill 编辑后直接使用最新内容，不保存历史版本。
-
-### agent_skill_files
-
-系统预设 Skill 的附属目录和文本文件表。根 `SKILL.md` 不在本表重复保存，仍以 `agent_skills.content` 为唯一内容来源。
-
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `skill_id` | string | 所属系统 Skill ID，与 `path` 组成联合主键 |
-| `path` | string | Skill 包内安全相对路径 |
-| `kind` | string | `folder` 或 `file` |
-| `content` | text | 文件正文；文件夹为空，每个文件最多 20000 字 |
-| `sort` | number | 同一目录内的显示顺序 |
-| `created_at` | string | 创建时间 |
-| `updated_at` | string | 更新时间 |
-
-后台保存系统 Skill 时会在同一数据库事务中替换该 Skill 的附属目录记录；普通用户 Skill 仍然只允许单文件内容，不写入本表。Agent 只在当前激活的系统 Skill 明确引用附属文件时按路径读取，不会把整个目录每轮注入模型上下文。
-
 ### assets
 
 素材表。当前用于后台素材库。
@@ -185,11 +174,11 @@ S3/R2 与 WebDAV 共用的媒体文件索引表，不保存画布、素材列表
 | `user_display_name` | string | 用户显示名 |
 | `model` | string | 模型名称 |
 | `channel_id` | string | 模型渠道 ID |
+| `sub2api_key_id` | int64 | 提交视频任务时绑定的原 Sub2API API Key 数字 ID；后台轮询按 `(user_id, sub2api_key_id)` 解密已启用凭据持续查询 |
 | `channel_name` | string | 模型渠道名称 |
-| `source` | string | 任务来源：`video-workbench`、`canvas`、`workflow` |
+| `source` | string | 任务来源：`video-workbench`、`canvas` |
 | `source_id` | string | 来源内 ID，画布任务记录画布节点 ID，视频创作台为空 |
 | `upstream_task_id` | string | 上游任务 ID |
-| `workflow_ref` | text | 仅新工作流任务使用的渠道/条目精确引用；旧视频任务为空 |
 | `upstream_video_id` | string | 上游视频 ID，例如 Agnes 的 `video_...` |
 | `status` | string | 状态：`queued`、`processing`、`completed`、`failed` |
 | `progress` | number | 生成进度，0-100 |
@@ -202,7 +191,6 @@ S3/R2 与 WebDAV 共用的媒体文件索引表，不保存画布、素材列表
 | `parameter_translation_snapshot` | text | 自定义转译视频的规则原文、变量、任务 ID 和已完成结果快照；不保存渠道密钥，不通过 JSON 响应返回 |
 | `response_body` | text | 创建任务时的响应摘要 |
 | `last_response` | text | 最近一次状态响应摘要 |
-| `credits` | decimal(20,2) | 创建任务时预扣算力点 |
 | `created_at` | string | 创建时间 |
 | `updated_at` | string | 更新时间 |
 | `started_at` | string | 上游开始时间 |
@@ -258,7 +246,6 @@ S3/R2 与 WebDAV 共用的媒体文件索引表，不保存画布、素材列表
 | `node_id` | string | 画布节点 ID |
 | `model` | string | 模型名称 |
 | `channel_id` | string | 模型渠道 ID |
-| `workflow_ref` | text | 仅新工作流任务使用的渠道/条目精确引用；旧图片任务为空 |
 | `status` | string | 状态：`queued`、`processing`、`completed`、`failed` |
 | `progress` | number | 生成进度 |
 | `prompt` | text | 提示词 |
@@ -288,7 +275,6 @@ S3/R2 与 WebDAV 共用的媒体文件索引表，不保存画布、素材列表
 | `node_id` | string | 画布节点 ID |
 | `model` | string | 模型名称 |
 | `channel_id` | string | 模型渠道 ID |
-| `workflow_ref` | text | 仅新工作流任务使用的渠道/条目精确引用；旧音频任务为空 |
 | `status` | string | 状态：`queued`、`processing`、`completed`、`failed` |
 | `progress` | number | 生成进度 |
 | `prompt` | text | 提示词 |
@@ -302,53 +288,6 @@ S3/R2 与 WebDAV 共用的媒体文件索引表，不保存画布、素材列表
 | `completed_at` | string | 完成时间 |
 
 索引：`idx_canvas_audio_tasks_user_source_node (user_id, source, source_id, node_id)`
-
-### comfy_bridges
-
-ComfyUI Bridge 设备表。每台可访问一处 ComfyUI 的独立程序注册一条设备；工作流配置仍保存在系统设置或用户模型配置 JSON 中，不在此表重复保存。
-
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `id` | string | Bridge ID，主键 |
-| `owner_scope` | string | `system` 或 `personal` |
-| `owner_id` | string | 系统设备为 `system`，个人设备为用户 ID |
-| `name` | string | 设备显示名称 |
-| `token_hash` | string | 专用 Token 的 SHA-256 摘要，唯一索引；不保存明文 Token |
-| `enabled` | boolean | Token 有效标记；删除设备时整行移除 |
-| `last_seen_at` | datetime | 最近一次心跳时间，用于判断在线状态 |
-| `capabilities_json` | 大文本 | ComfyUI 地址、工作流目录及发现的工作流 ID/标题清单 |
-| `created_at` | datetime | 创建时间 |
-| `updated_at` | datetime | 更新时间 |
-
-索引：`idx_comfy_bridges_owner (owner_scope, owner_id)`。
-
-### comfy_bridge_requests
-
-Bridge 持久化请求队列表。普通执行请求由服务端按设备分配，Bridge 通过短租约领取和续租；ComfyUI 媒体只回传本机结果地址等小型元数据，服务端结算关联业务任务，删除设备或超过一小时硬截止的未完成请求标记失败，Bridge 确认不再需要重传后进入十分钟清理等待期。`inspect_workflow` 检查请求的硬截止为三十秒，调用方读取结果后立即删除；服务异常中断遗留的已完成检查请求由现有后台循环在三十秒后清理。
-
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `id` | string | 请求 ID，主键 |
-| `bridge_id` | string | 目标 Bridge ID |
-| `owner_scope` | string | `system` 或 `personal` |
-| `owner_id` | string | 系统或用户归属 ID |
-| `task_id` | string | 对应图片、视频或音频任务 ID；检查请求为空 |
-| `kind` | string | 输出用途：`image`、`video`、`audio`，或按需读取工作流的 `inspect_workflow` |
-| `status` | string | `pending`、`claimed`、`succeeded`、`failed` |
-| `payload_json` | 大文本 | 执行请求的工作流、字段覆盖及媒体输入，或检查请求的工作流 ID/JSON |
-| `result_json` | 大文本 | Bridge 回传的本机结果地址、文件名、MIME 等小型媒体元数据，或按需检查得到的工作流 JSON、字段和拓扑 |
-| `error` | text | 失败原因 |
-| `claimed_at` | datetime | 领取或重新领取时间 |
-| `lease_token` | string | 当前领取者的租约令牌；续租、检查点和结果回传必须匹配 |
-| `lease_expires_at` | datetime | 短租约到期时间；到期的 `claimed` 请求可以重新领取 |
-| `checkpoint_json` | text | Bridge 已持久化的执行检查点，包括提交中状态与 ComfyUI `prompt_id`；提交状态不明确时按失败退款处理，不重复提交 |
-| `completed_at` | datetime | 完成或失败时间 |
-| `cleanup_ready_at` | datetime | 普通执行请求在业务任务完成结算且 Bridge 已确认结果后写入，超过十分钟由后台循环物理删除；检查请求完成时写入，正常由调用方立即删除，服务异常中断遗留记录在三十秒后由后台循环清理 |
-| `expires_at` | datetime | 普通执行请求为一小时硬截止，`inspect_workflow` 为三十秒硬截止，均不因续租延长 |
-| `created_at` | datetime | 创建时间 |
-| `updated_at` | datetime | 更新时间 |
-
-索引：`idx_comfy_bridge_queue (bridge_id, status)`、`task_id`、`lease_expires_at`、`cleanup_ready_at`、`expires_at`。
 
 ### canvas_projects
 
@@ -368,11 +307,11 @@ Bridge 持久化请求队列表。普通执行请求由服务端按设备分配�
 
 ### settings
 
-系统配置表。`public` 放前端可读取的公开配置，`private` 放仅后端和管理员可读取的私有配置；`agent-skills-initialized` 是默认 Skill 首次初始化标记，避免管理员删除后被启动流程重新创建。配置值都用 JSON。
+系统配置表。`public` 放前端可读取的公开配置，`private` 放仅后端和管理员可读取的私有配置；配置值都用 JSON。
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `key` | string | 主键：`public`、`private`、`agent-skills-initialized` |
+| `key` | string | 主键：`public`、`private` |
 | `value` | json | 配置内容 |
 | `created_at` | string | 创建时间 |
 | `updated_at` | string | 更新时间 |
@@ -387,63 +326,23 @@ Bridge 持久化请求队列表。普通执行请求由服务端按设备分配�
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `modelChannel` | object | 模型渠道公开配置组 |
-| `auth` | object | 公开登录配置 |
+| `modelChannel` | object | 系统内置提示词配置 |
+| `storage` | object | 存储模式与用户存储提供方开关 |
 
 `modelChannel` 当前字段：
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `availableModels` | string[] | 系统可用模型列表 |
-| `availableWorkflows` | string[] | 对用户开放的系统工作流标识列表；空列表表示开放全部已启用工作流，非空时只开放勾选项 |
-| `modelCosts` | object[] | 模型算力点配置 |
-| `defaultModel` | string | 默认模型 |
-| `defaultImageModel` | string | 默认图片模型 |
-| `defaultVideoModel` | string | 默认视频模型 |
-| `defaultTextModel` | string | 默认文本模型 |
-| `systemPrompt` | string | 系统提示词 |
-| `allowCustomChannel` | bool | 是否允许用户自定义渠道，默认允许，关闭后前端只提供走后端渠道的模式 |
-
-`modelCosts` 每项字段：
-
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `model` | string | 模型名称 |
-| `resolution` | string | 可选，视频分辨率覆盖价；未匹配时使用同模型未设置分辨率的默认单价 |
-| `credits` | number | 图片每张、视频每秒、文本和音频每次调用预扣的算力点，最多保留两位小数；视频智能时长 `-1` 按 15 秒计算，未配置默认不扣除 |
-
-`auth.linuxDo` 当前字段：
-
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `enabled` | bool | 是否开启 Linux.do 登录 |
+| `systemPrompt` | string | 系统提示词兜底文本 |
+| `systemPrompts` | object | 分用途内置系统提示词（`image`、`video`、`text`） |
 
 `private.value` 当前字段：
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `channels` | object[] | 模型渠道配置列表 |
 | `promptSync` | object | GitHub 远程提示词定时同步配置 |
-| `auth` | object | 私有登录配置 |
-
-`channels` 每项字段：
-
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `protocol` | string | 协议；原模型协议保持不变，另支持 `runninghub`、`comfyui` 工作流渠道 |
-| `name` | string | 渠道名称 |
-| `baseUrl` | string | 渠道接口地址 |
-| `apiKey` | string | 渠道密钥 |
-| `models` | string[] | 渠道可用模型列表 |
-| `modelCapabilities` | object | 当前渠道手动修改过的模型分类，键为模型名称，值为 `image`、`video`、`text`、`audio`；未设置的模型沿用系统识别。公开渠道同时下发可用模型的分类，个人渠道随用户模型配置保存 |
-| `weight` | number | 渠道权重，同一模型命中多个渠道时按权重随机 |
-| `enabled` | bool | 是否启用 |
-| `remark` | string | 备注 |
-| `uploadApiKey` | string | RunningHub 企业级素材上传 Key，仅私有设置保存 |
-| `bridgeId` | string | ComfyUI 渠道绑定的 Bridge 设备 ID |
-| `comfyUrl` | string | 生成 Bridge 启动命令时使用的 ComfyUI 地址，仅在私有设置保存 |
-| `workflowDir` | string | 生成 Bridge 启动命令时使用的工作流目录，仅在私有设置保存 |
-| `workflows` | object[] | 工作流条目、逐条启停、字段映射及 API JSON；只在私有设置保存完整内容 |
+| `aiLog` | object | AI 调用日志与定时清理配置 |
+| `storage` | object | 私有对象存储与 WebDAV 配置 |
 
 `promptSync` 字段：
 
@@ -451,38 +350,3 @@ Bridge 持久化请求队列表。普通执行请求由服务端按设备分配�
 | --- | --- | --- |
 | `enabled` | bool | 是否开启定时同步，默认开启 |
 | `cron` | string | Cron 表达式，默认每天 0 点 |
-
-`auth.linuxDo` 当前字段：
-
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `clientId` | string | Linux.do OAuth App Client ID |
-| `clientSecret` | string | Linux.do OAuth App Client Secret，后台返回时隐藏 |
-
-后端请求模型时，先按模型名筛选启用且包含该模型的渠道，再按 `weight` 加权随机选择一个渠道。
-
-RunningHub/ComfyUI 不加入上述普通模型筛选：系统工作流公开列表为空时下发全部已启用条目，非空时只下发已启用且已勾选条目的名称、ID 和用途；不会公开密钥、Bridge Token、字段映射或完整工作流 JSON。个人工作流在 `user_configs.model_config.workflowChannels` 中按账号隔离。
-
-### credit_logs
-
-用户算力点变更流水表。当前记录后台手动调整、模型调用预扣和模型调用失败返还。
-
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `id` | string | 主键 |
-| `user_id` | string | 关联用户 ID |
-| `type` | string | 类型：`admin_adjust`、`ai_consume`、`ai_refund` |
-| `amount` | decimal(20,2) | 本次变动数量，增加为正，扣减为负 |
-| `balance` | decimal(20,2) | 变动后的用户算力点余额 |
-| `related_id` | string | 关联业务 ID，可为空 |
-| `remark` | string | 备注 |
-| `extra` | json | 扩展信息 |
-| `created_at` | string | 创建时间 |
-
-`type` 当前取值：
-
-| 值 | 说明 |
-| --- | --- |
-| `admin_adjust` | 后台手动调整 |
-| `ai_consume` | 调用后端模型接口消费 |
-| `ai_refund` | 后端模型接口调用失败返还 |

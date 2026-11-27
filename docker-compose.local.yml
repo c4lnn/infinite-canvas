@@ -1,6 +1,7 @@
 services:
   app:
     image: infinite-canvas:local
+    container_name: infinite-canvas
     build:
       context: .
       dockerfile: Dockerfile
@@ -10,4 +11,12 @@ services:
       - ./data:/app/data
     ports:
       - "3000:3000"
+    networks:
+      - default
+      - sub2api_net
     restart: unless-stopped
+
+networks:
+  sub2api_net:
+    external: true
+    name: sub2api-local_sub2api-network

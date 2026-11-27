@@ -11,12 +11,14 @@ self.addEventListener("message", (event) => {
 });
 self.addEventListener("fetch", (event) => {
     const url = new URL(event.request.url);
-    if (!url.pathname.startsWith("/webdav-media/")) return;
-    event.respondWith(streamWebDAVMedia(event, url));
+    const marker = "/webdav-media/";
+    const idx = url.pathname.indexOf(marker);
+    if (idx < 0) return;
+    event.respondWith(streamWebDAVMedia(event, url.pathname.slice(idx + marker.length)));
 });
 
-async function streamWebDAVMedia(event, url) {
-    const parts = url.pathname.slice("/webdav-media/".length).split("/");
+async function streamWebDAVMedia(event, suffixPath) {
+    const parts = suffixPath.split("/");
     const id = decodeURIComponent(parts.shift() || "");
     const objectKey = decodeURIComponent(parts.join("/"));
     const config = configs.get(id) || await requestConfig(event.clientId, id);

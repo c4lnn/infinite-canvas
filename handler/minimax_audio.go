@@ -14,8 +14,7 @@ import (
 
 func prepareMiniMaxTTSRequest(input aiProtocolRequest) (aiProtocolRequest, bool, error) {
 	official := service.IsMiniMaxChannel(input.channel) && service.IsMiniMaxTTSModelName(input.modelName)
-	tokenDance := service.IsTokenDanceChannel(input.channel) && input.protocol == "minimax:t2a_v2"
-	if input.endpoint != "/audio/speech" || !official && !tokenDance {
+	if input.endpoint != "/audio/speech" || !official {
 		return input, false, nil
 	}
 	if !strings.Contains(strings.ToLower(input.contentType), "application/json") {
@@ -72,14 +71,9 @@ func prepareMiniMaxTTSRequest(input aiProtocolRequest) (aiProtocolRequest, bool,
 	return input, true, nil
 }
 
-func copyMiniMaxTTSResponse(w http.ResponseWriter, response *http.Response, request *http.Request, channel model.ModelChannel, context aiLogContext, onFailure func()) bool {
+func copyMiniMaxTTSResponse(w http.ResponseWriter, response *http.Response, _ *http.Request, channel model.ModelChannel, context aiLogContext, onFailure func()) bool {
 	official := service.IsMiniMaxChannel(channel) && service.IsMiniMaxTTSModelName(context.Model)
-	tokenDanceModel := strings.ToLower(strings.TrimSpace(context.Model))
-	tokenDance := service.IsTokenDanceChannel(channel) &&
-		strings.HasPrefix(tokenDanceModel, "minimax-") &&
-		service.IsMiniMaxTTSModelName(strings.TrimPrefix(tokenDanceModel, "minimax-")) &&
-		strings.HasSuffix(strings.ToLower(request.URL.Path), "/minimax/v1/t2a_v2")
-	if context.Endpoint != "/audio/speech" || !official && !tokenDance {
+	if context.Endpoint != "/audio/speech" || !official {
 		return false
 	}
 	payload, err := io.ReadAll(response.Body)

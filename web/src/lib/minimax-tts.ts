@@ -22,8 +22,7 @@ export const miniMaxTtsFormatOptions = [
 export function isMiniMaxTtsConfig(config: AiConfig, modelName: string) {
     const model = modelName.trim().toLowerCase();
     const protocol = channelProtocolForConfig({ ...config, model: modelName, audioModel: modelName });
-    if (protocol === "minimax") return miniMaxTtsModels.has(model);
-    return protocol === "tokendance" && model.startsWith("minimax-") && miniMaxTtsModels.has(model.slice(8));
+    return protocol === "minimax" && miniMaxTtsModels.has(model);
 }
 
 export function normalizeMiniMaxTtsVoice(value: string) {

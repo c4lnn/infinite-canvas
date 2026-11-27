@@ -10,3 +10,5 @@ data/
 web/public/InfiniteCanvas-ComfyBridge*
 .DS_Store
 .idea
+.agents/
+.codegraph/

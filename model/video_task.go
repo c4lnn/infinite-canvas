@@ -7,8 +7,8 @@ type VideoTask struct {
 	Model                        string  `json:"model" gorm:"index"`
 	ChannelID                    string  `json:"channelId" gorm:"index"`
 	UserChannelID                string  `json:"userChannelId" gorm:"index"`
+	Sub2APIKeyID                 int64   `json:"sub2apiKeyId,omitempty" gorm:"column:sub2api_key_id;index"`
 	ChannelName                  string  `json:"channelName" gorm:"size:191"`
-	WorkflowRef                  string  `json:"workflowRef,omitempty" gorm:"type:text"`
 	Source                       string  `json:"source" gorm:"index;index:idx_video_tasks_user_source_status_created_at,priority:2"`
 	SourceID                     string  `json:"source_id" gorm:"index"`
 	UpstreamTaskID               string  `json:"upstreamTaskId" gorm:"index"`
@@ -24,7 +24,6 @@ type VideoTask struct {
 	ParameterTranslationSnapshot string  `json:"-"`
 	ResponseBody                 string  `json:"responseBody"`
 	LastResponse                 string  `json:"lastResponse"`
-	Credits                      float64 `json:"credits" gorm:"type:decimal(20,2)"`
 	CreatedAt                    string  `json:"createdAt" gorm:"index;index:idx_video_tasks_status_created_at,priority:2;index:idx_video_tasks_user_source_status_created_at,priority:4"`
 	UpdatedAt                    string  `json:"updatedAt" gorm:"index"`
 	StartedAt                    string  `json:"startedAt" gorm:"size:64"`

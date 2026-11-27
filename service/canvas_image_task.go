@@ -19,10 +19,6 @@ type CanvasImageTaskCreateInput struct {
 	ChannelID       string
 	UserChannelID   string
 	ChannelName     string
-	WorkflowRef     string
-	Credits         float64
-	BillingName     string
-	BillingPath     string
 	Prompt          string
 	GenerationType  string
 	Endpoint        string
@@ -43,8 +39,6 @@ func CreateCanvasImageTask(input CanvasImageTaskCreateInput) (model.CanvasImageT
 		ChannelID:       strings.TrimSpace(input.ChannelID),
 		UserChannelID:   strings.TrimSpace(input.UserChannelID),
 		ChannelName:     strings.TrimSpace(input.ChannelName),
-		WorkflowRef:     input.WorkflowRef,
-		Credits:         input.Credits,
 		Status:          "queued",
 		Progress:        0,
 		Prompt:          strings.TrimSpace(input.Prompt),
@@ -55,13 +49,7 @@ func CreateCanvasImageTask(input CanvasImageTaskCreateInput) (model.CanvasImageT
 		CreatedAt:       current,
 		UpdatedAt:       current,
 	}
-	saved := task
-	var err error
-	if input.WorkflowRef != "" {
-		err = ConsumeUserCredits(task.UserID, input.BillingName, task.Credits, input.BillingPath, &task)
-	} else {
-		saved, err = repository.SaveCanvasImageTask(task)
-	}
+	saved, err := repository.SaveCanvasImageTask(task)
 	if err == nil {
 		WakeVideoTaskPoller()
 	}
@@ -136,9 +124,6 @@ func CanvasImageTaskResponse(task model.CanvasImageTask) map[string]any {
 		result["mimeType"] = task.MimeType
 		result["bytes"] = task.Bytes
 	}
-	if task.WorkflowRef != "" {
-		result["workflowRef"] = task.WorkflowRef
-	}
 	if task.Error != "" || task.ErrorDetail != "" {
 		result["error"] = map[string]any{"message": firstVideoTaskValue(task.Error, task.ErrorDetail)}
 		result["error_detail"] = task.ErrorDetail
@@ -150,8 +135,6 @@ func normalizeCanvasImageTaskSource(source string) string {
 	switch strings.ToLower(strings.TrimSpace(source)) {
 	case "image-workbench":
 		return "image-workbench"
-	case "workflow":
-		return "workflow"
 	case "canvas", "":
 		return "canvas"
 	default:

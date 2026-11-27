@@ -1,17 +1,16 @@
 import axios from "axios";
+import { withBasePath } from "@/constant/env";
 import { executeParameterTranslation, findParameterTranslation, normalizeTranslationAspectRatio, translationBody, translationHeaders, type TranslationInput } from "./channel-parameter-translation";
 
 import { isMiniMaxChannel, miniMaxModels } from "@/lib/minimax-video";
 import { dataUrlToFile } from "@/lib/image-utils";
 import { isKIESeedreamLayerDecompositionModel } from "@/lib/kie-models";
 import { isMimoChannel, mimoModels } from "@/lib/mimo-tts";
-import { modelChannelAttributionHeaders } from "@/lib/model-channel";
 import { dataUrlToGeminiInlineData, geminiActionUrl, geminiDirectHeaders, geminiErrorMessage, isGeminiConfig, normalizeGeminiBaseUrl } from "@/lib/gemini";
 import { autoSyncImage, imageToDataUrl, resolveImageUrl, type UploadedImage } from "@/services/image-storage";
 import { buildApiUrl, channelIdForActiveModel, channelProtocolForConfig, directAIProviderForConfig, localChannelForActiveModel, type AiConfig } from "@/stores/use-config-store";
 import { useUserStore } from "@/stores/use-user-store";
 import { fetchAutoDLWorkflows } from "./autodl";
-import { tokenDanceRecoveryMessage } from "./protocols/tokendance";
 import type { ReferenceImage } from "@/types/image";
 import { nanoid } from "nanoid";
 
@@ -52,7 +51,6 @@ export type CanvasImageTask = {
     channelId?: string;
     userChannelId?: string;
     channelName?: string;
-    workflowRef?: string;
     model?: string;
     prompt?: string;
     status: "queued" | "processing" | "completed" | "failed" | string;
@@ -74,7 +72,7 @@ export type CanvasImageTask = {
     error?: { message?: string };
     error_detail?: string;
 };
-export type CanvasImageTaskOptions = { nodeId?: string; source?: "canvas" | "image-workbench" | "workflow"; sourceId?: string; clientTaskId?: string; signal?: AbortSignal; onServerTask?: () => void };
+export type CanvasImageTaskOptions = { nodeId?: string; source?: "canvas" | "image-workbench"; sourceId?: string; clientTaskId?: string; signal?: AbortSignal; onServerTask?: () => void };
 
 type ParsedImageResponse = {
     images: GeneratedImage[];
@@ -529,7 +527,7 @@ function usesAccountProxy(config: AiConfig) {
 }
 
 export function aiApiUrl(config: AiConfig, path: string) {
-    if (usesAccountProxy(config)) return `/api/v1${path}`;
+    if (usesAccountProxy(config)) return withBasePath(`/api/v1${path}`);
     const channel = localChannelForActiveModel(config);
     return buildApiUrl(channel?.baseUrl || config.baseUrl, path);
 }
@@ -555,7 +553,6 @@ export function aiHeaders(config: AiConfig, contentType?: string) {
     if (isGeminiConfig(config)) return geminiDirectHeaders(config);
     return {
         Authorization: `Bearer ${localChannelForActiveModel(config)?.apiKey || config.apiKey}`,
-        ...modelChannelAttributionHeaders(channelProtocolForConfig(config)),
         ...(contentType ? { "Content-Type": contentType } : {}),
     };
 }
@@ -569,7 +566,7 @@ async function writeLocalAICallLog(config: AiConfig, endpoint: string, startedAt
     const token = useUserStore.getState().token;
     if (!token) return;
     const channel = localChannelForActiveModel(config);
-    await fetch("/api/v1/ai-logs", {
+    await fetch(withBasePath("/api/v1/ai-logs"), {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
         body: JSON.stringify({
@@ -580,7 +577,6 @@ async function writeLocalAICallLog(config: AiConfig, endpoint: string, startedAt
             channelName: channel?.name || "本地直连",
             status,
             durationMs: Date.now() - startedAt,
-            credits: 0,
             requestBody,
             responseBody,
             error,
@@ -1058,7 +1054,7 @@ export async function createCanvasImageTask(config: AiConfig & { seedIndex?: num
     const request: RequestInit = translation ? {method:"POST",headers:translationHeaders(config,translation),body:JSON.stringify({endpoint:references.length ? "/images/edits" : "/images/generations",nodeId:options.nodeId || "",source:options.source || "canvas",sourceId:options.sourceId || "",clientTaskId:options.clientTaskId || "",prompt,request:translationBody(config,await imageTranslationInput(config,prompt,references,params))})} : await createCanvasImageTaskRequest({ ...config, count: "1" }, prompt, references, params, options);
     options.signal?.throwIfAborted();
     options.onServerTask?.();
-    const response = await fetch("/api/v1/canvas/image-tasks", request);
+    const response = await fetch(withBasePath("/api/v1/canvas/image-tasks"), request);
     if (!response.ok) {
         const error = await fetchErrorDetail(response, "图片任务创建失败");
         throw new ImageRequestError(error.message, error.detail);
@@ -1072,7 +1068,7 @@ export async function createCanvasImageTask(config: AiConfig & { seedIndex?: num
 export async function pollCanvasImageTaskStatus(taskId: string, signal?: AbortSignal): Promise<CanvasImageTask> {
     const token = useUserStore.getState().token;
     if (!token) throw new Error("请先登录后再使用云端渠道");
-    const response = await fetch(`/api/v1/canvas/image-tasks/${encodeURIComponent(taskId)}`, {
+    const response = await fetch(withBasePath(`/api/v1/canvas/image-tasks/${encodeURIComponent(taskId)}`), {
         signal,
         headers: { Authorization: `Bearer ${token}` },
     });
@@ -1216,11 +1212,7 @@ export async function requestImageQuestion(config: AiConfig, messages: ChatCompl
             });
             if (!response.ok) {
                 const error = await fetchErrorDetail(response, "请求失败");
-                throw new ImageRequestError(
-                    tokenDanceRecoveryMessage(channelProtocolForConfig(config) === "tokendance" ? response.headers.get("TokenDance-Recovery-Action") : null)
-                        || error.message,
-                    error.detail,
-                );
+                throw new ImageRequestError(error.message, error.detail);
             }
             if (isEventStreamResponse(response)) {
                 await readJsonServerSentEvents(response, (event) => {
@@ -1283,7 +1275,6 @@ export async function fetchImageModels(config: AiConfig) {
         const response = await axios.get<{ data?: Array<{ id?: string }>; error?: { message?: string } }>(buildApiUrl(config.baseUrl, "/models"), {
             headers: {
                 Authorization: `Bearer ${config.apiKey}`,
-                ...modelChannelAttributionHeaders(channel?.protocol || ""),
             },
             timeout: IMAGE_REQUEST_TIMEOUT_SECONDS * 1000,
         });
@@ -1307,7 +1298,7 @@ async function requestGeminiImageSingle(config: AiConfig, prompt: string, refere
         body,
         params.timeoutSeconds,
         () => requestWithTransientRetry(() => withTimeout(params.timeoutSeconds, params.signal, (signal) => fetch(
-            proxy ? `/api/v1${references.length ? "/images/edits" : "/images/generations"}` : geminiActionUrl(channel?.baseUrl || config.baseUrl, config.model, "generateContent"),
+            proxy ? withBasePath(`/api/v1${references.length ? "/images/edits" : "/images/generations"}`) : geminiActionUrl(channel?.baseUrl || config.baseUrl, config.model, "generateContent"),
             { method: "POST", headers: proxy ? aiHeaders(config, "application/json") : geminiDirectHeaders(config), body: JSON.stringify(nativeBody), signal },
         ))),
         async (response) => {
@@ -1381,7 +1372,7 @@ async function requestGeminiText(config: AiConfig, messages: ChatCompletionMessa
     const body = await createGeminiTextBody(config, withSystemMessage(config, messages));
     const proxy = usesAccountProxy(config);
     const channel = localChannelForActiveModel(config);
-    const response = await fetch(proxy ? "/api/v1/chat/completions" : geminiActionUrl(channel?.baseUrl || config.baseUrl, config.model, "streamGenerateContent"), {
+    const response = await fetch(proxy ? withBasePath("/api/v1/chat/completions") : geminiActionUrl(channel?.baseUrl || config.baseUrl, config.model, "streamGenerateContent"), {
         method: "POST",
         headers: proxy ? { ...aiHeaders(config, "application/json"), ...(signal ? { "X-Canvas-Node-Request": "true" } : {}) } : geminiDirectHeaders(config),
         body: JSON.stringify(proxy ? body : withoutModel(body)),
@@ -1554,10 +1545,10 @@ async function requestAgnesImageEdit(config: AiConfig & { seedIndex?: number; se
     );
 }
 
-export async function listCanvasImageTasks(config: AiConfig, sources: Array<"image-workbench" | "workflow" | "canvas"> = []) {
+export async function listCanvasImageTasks(config: AiConfig, sources: Array<"image-workbench" | "canvas"> = []) {
     if (!usesAccountProxy(config)) return [];
     const query = sources.length ? `?${sources.map((source) => `source=${encodeURIComponent(source)}`).join("&")}` : "";
-    const response = await fetch(`/api/v1/canvas/image-tasks${query}`, {
+    const response = await fetch(withBasePath(`/api/v1/canvas/image-tasks${query}`), {
         headers: aiHeaders(config),
     });
     if (!response.ok) {
@@ -1572,7 +1563,7 @@ export async function listCanvasImageTasks(config: AiConfig, sources: Array<"ima
 export async function batchCanvasImageTaskStatus(config: AiConfig, ids: string[]) {
     const taskIds = Array.from(new Set(ids.map((id) => id.trim()).filter(Boolean)));
     if (!usesAccountProxy(config) || !taskIds.length) return [];
-    const response = await fetch("/api/v1/canvas/image-tasks/status", {
+    const response = await fetch(withBasePath("/api/v1/canvas/image-tasks/status"), {
         method: "POST",
         headers: aiHeaders(config, "application/json"),
         body: JSON.stringify({ ids: taskIds }),
@@ -1588,7 +1579,7 @@ export async function batchCanvasImageTaskStatus(config: AiConfig, ids: string[]
 
 export async function deleteCanvasImageTask(config: AiConfig, task?: CanvasImageTask | null) {
     if (!usesAccountProxy(config) || !task?.id) return;
-    const response = await fetch(`/api/v1/canvas/image-tasks/${encodeURIComponent(task.id)}`, {
+    const response = await fetch(withBasePath(`/api/v1/canvas/image-tasks/${encodeURIComponent(task.id)}`), {
         method: "DELETE",
         headers: aiHeaders(config),
     });

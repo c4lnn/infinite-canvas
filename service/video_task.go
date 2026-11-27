@@ -16,7 +16,6 @@ import (
 const videoTaskPollInterval = 5 * time.Second
 const videoTaskFinishedRetention = 10 * time.Minute
 const videoTaskCleanupInterval = 10 * time.Minute
-const runningHubWorkflowPageSize = 200
 
 var (
 	videoTaskPollerOnce  sync.Once
@@ -35,8 +34,8 @@ type VideoTaskCreateInput struct {
 	Model                        string
 	ChannelID                    string
 	UserChannelID                string
+	Sub2APIKeyID                 int64
 	ChannelName                  string
-	WorkflowRef                  string
 	Source                       string
 	SourceID                     string
 	ClientTaskID                 string
@@ -51,9 +50,6 @@ type VideoTaskCreateInput struct {
 	ErrorDetail                  string
 	RequestBody                  string
 	ResponseBody                 string
-	Credits                      float64
-	BillingName                  string
-	BillingPath                  string
 }
 
 type VideoTaskPollUpdate struct {
@@ -84,8 +80,8 @@ func CreateVideoTask(input VideoTaskCreateInput) (model.VideoTask, error) {
 		Model:                        strings.TrimSpace(input.Model),
 		ChannelID:                    strings.TrimSpace(input.ChannelID),
 		UserChannelID:                strings.TrimSpace(input.UserChannelID),
+		Sub2APIKeyID:                 input.Sub2APIKeyID,
 		ChannelName:                  strings.TrimSpace(input.ChannelName),
-		WorkflowRef:                  input.WorkflowRef,
 		Source:                       normalizeVideoTaskSource(input.Source),
 		SourceID:                     strings.TrimSpace(input.SourceID),
 		UpstreamTaskID:               strings.TrimSpace(input.UpstreamTaskID),
@@ -101,7 +97,6 @@ func CreateVideoTask(input VideoTaskCreateInput) (model.VideoTask, error) {
 		ParameterTranslationSnapshot: input.ParameterTranslationSnapshot,
 		ResponseBody:                 input.ResponseBody,
 		LastResponse:                 input.ResponseBody,
-		Credits:                      normalizeCredits(input.Credits),
 		CreatedAt:                    current,
 		UpdatedAt:                    current,
 	}
@@ -113,15 +108,8 @@ func CreateVideoTask(input VideoTaskCreateInput) (model.VideoTask, error) {
 		task.Status = "failed"
 		task.CompletedAt = videoTaskTime(time.Now())
 	}
-	var saved model.VideoTask
-	var err error
-	if input.WorkflowRef != "" {
-		saved = task
-		err = ConsumeUserCredits(saved.UserID, input.BillingName, saved.Credits, input.BillingPath, &saved)
-	} else {
-		saved, err = repository.SaveVideoTask(task)
-	}
-	if err == nil && input.WorkflowRef == "" && !IsCompletedVideoTaskStatus(saved.Status) && !IsFailedVideoTaskStatus(saved.Status) {
+	saved, err := repository.SaveVideoTask(task)
+	if err == nil && !IsCompletedVideoTaskStatus(saved.Status) && !IsFailedVideoTaskStatus(saved.Status) {
 		WakeVideoTaskPoller()
 	}
 	return saved, err
@@ -171,13 +159,13 @@ func VideoTaskResponse(task model.VideoTask) map[string]any {
 		"updatedAt":     task.UpdatedAt,
 		"request_body":  task.RequestBody,
 	}
+	if task.Sub2APIKeyID > 0 {
+		result["sub2apiKeyId"] = task.Sub2APIKeyID
+	}
 	if task.VideoURL != "" {
 		result["url"] = task.VideoURL
 		result["video_url"] = task.VideoURL
 		result["data"] = []map[string]any{{"url": task.VideoURL}}
-	}
-	if task.WorkflowRef != "" {
-		result["workflowRef"] = task.WorkflowRef
 	}
 	if task.ParameterTranslationSnapshot != "" {
 		result["parameter_translation"] = true
@@ -230,7 +218,6 @@ func runVideoTaskPoller() {
 	lastCleanupAt := time.Time{}
 	lastImageCleanupAt := time.Time{}
 	lastAudioCleanupAt := time.Time{}
-	workflowCursorCreatedAt, workflowCursorID := "", ""
 	for range videoTaskPollWake {
 		for {
 			current := time.Now()
@@ -240,20 +227,6 @@ func runVideoTaskPoller() {
 				waitForNextVideoTaskPoll()
 				continue
 			}
-			workflowTasks, workflowErr := repository.ListDueRunningHubWorkflowTasks(workflowCursorCreatedAt, workflowCursorID, runningHubWorkflowPageSize)
-			if workflowErr == nil && len(workflowTasks) == 0 && workflowCursorCreatedAt != "" {
-				workflowCursorCreatedAt, workflowCursorID = "", ""
-				workflowTasks, workflowErr = repository.ListDueRunningHubWorkflowTasks("", "", runningHubWorkflowPageSize)
-			}
-			if workflowErr != nil {
-				log.Printf("list due RunningHub workflow tasks failed err=%v", workflowErr)
-				workflowTasks = nil
-			} else if len(workflowTasks) == runningHubWorkflowPageSize {
-				last := workflowTasks[len(workflowTasks)-1]
-				workflowCursorCreatedAt, workflowCursorID = last.CreatedAt, last.ID
-			} else {
-				workflowCursorCreatedAt, workflowCursorID = "", ""
-			}
 			hasImageTasks, imageErr := repository.HasActiveCanvasImageTasks()
 			if imageErr != nil {
 				log.Printf("check active canvas image tasks failed err=%v", imageErr)
@@ -262,8 +235,8 @@ func runVideoTaskPoller() {
 			if audioErr != nil {
 				log.Printf("check active canvas audio tasks failed err=%v", audioErr)
 			}
-			if len(tasks) == 0 && len(workflowTasks) == 0 && !hasImageTasks && !hasAudioTasks {
-				if workflowErr != nil || imageErr != nil || audioErr != nil {
+			if len(tasks) == 0 && !hasImageTasks && !hasAudioTasks {
+				if imageErr != nil || audioErr != nil {
 					waitForNextVideoTaskPoll()
 					continue
 				}
@@ -277,7 +250,7 @@ func runVideoTaskPoller() {
 				videoTaskRunningMu.Unlock()
 				break
 			}
-			if (len(tasks) > 0 || len(workflowTasks) > 0) && (lastCleanupAt.IsZero() || current.Sub(lastCleanupAt) >= videoTaskCleanupInterval) {
+			if len(tasks) > 0 && (lastCleanupAt.IsZero() || current.Sub(lastCleanupAt) >= videoTaskCleanupInterval) {
 				if err := repository.DeleteFinishedVideoTasksBefore(videoTaskTime(current.Add(-videoTaskFinishedRetention))); err != nil {
 					log.Printf("cleanup finished video tasks failed err=%v", err)
 				}
@@ -319,24 +292,6 @@ func runVideoTaskPoller() {
 					}
 					if err := UpdateVideoTaskFromPoll(task, update); err != nil {
 						log.Printf("update video task failed id=%s err=%v", task.ID, err)
-					}
-				}(task)
-			}
-			for _, task := range workflowTasks {
-				key := "workflow:" + task.ID
-				if _, loaded := inFlight.LoadOrStore(key, true); loaded {
-					continue
-				}
-				go func(task repository.RunningHubWorkflowTask) {
-					defer inFlight.Delete("workflow:" + task.ID)
-					kind := strings.SplitN(task.ID, "-", 3)[1]
-					ctx, cleanup, err := CanvasTaskContext(kind, task.UserID, task.ID)
-					if err != nil {
-						return
-					}
-					defer cleanup()
-					if err := pollRunningHubWorkflowTask(ctx, task); err != nil && ctx.Err() == nil {
-						log.Printf("poll RunningHub workflow task failed id=%s err=%v", task.ID, err)
 					}
 				}(task)
 			}
@@ -398,8 +353,7 @@ func UpdateVideoTaskFromPoll(task model.VideoTask, update VideoTaskPollUpdate) e
 		task.CompletedAt = videoTaskTime(time.Now())
 	}
 	if task.Status == "failed" {
-		extra, _ := json.Marshal(map[string]string{"model": task.Model, "path": "/videos"})
-		return repository.SaveFailedTranslatedVideoTask(task, model.CreditLog{ID: newID("credit"), UserID: task.UserID, Type: model.CreditLogTypeAIRefund, Amount: task.Credits, Remark: "模型调用失败返还 " + task.Model, Extra: string(extra), CreatedAt: current})
+		return repository.SaveFailedVideoTask(task)
 	}
 	return repository.UpdateVideoTask(task)
 }
@@ -442,8 +396,6 @@ func firstVideoTaskValue(values ...string) string {
 
 func normalizeVideoTaskSource(source string) string {
 	switch strings.ToLower(strings.TrimSpace(source)) {
-	case "workflow":
-		return "workflow"
 	case "canvas":
 		return "canvas"
 	case "video-workbench", "":

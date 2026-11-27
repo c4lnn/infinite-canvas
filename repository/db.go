@@ -78,13 +78,11 @@ func DB() (*gorm.DB, error) {
 		}
 		dbErr = db.AutoMigrate(
 			&model.User{},
-			&model.CreditLog{},
+			&model.UserSub2APIKey{},
+			&model.UserSub2APIState{},
 			&model.Prompt{},
-			&model.AgentSkill{},
-			&model.AgentSkillFile{},
 			&model.Asset{},
 			&model.Setting{},
-			&model.CreativeWorkflow{},
 			&model.UserConfig{},
 			&model.AICallLog{},
 			&model.StorageObject{},
@@ -94,8 +92,6 @@ func DB() (*gorm.DB, error) {
 			&model.CanvasImageTask{},
 			&model.CanvasAudioTask{},
 			&model.CanvasProject{},
-			&model.ComfyBridge{},
-			&model.ComfyBridgeRequest{},
 		)
 	})
 	return db, dbErr

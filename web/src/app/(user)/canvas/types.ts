@@ -44,7 +44,6 @@ export type CanvasNodeMetadata = {
     generationMode?: CanvasGenerationMode;
     generationType?: CanvasImageGenerationType;
     model?: string;
-    workflowRef?: import("@/lib/workflow-channel").WorkflowRef;
     channelId?: string;
     size?: string;
     quality?: string;
@@ -93,7 +92,7 @@ export type CanvasNodeMetadata = {
     startedAt?: number;
     progress?: number;
     clientTaskId?: string;
-    taskBackend?: "account" | "workflow";
+    taskBackend?: "account";
     imageTaskId?: string;
     imageTaskResultId?: string;
     audioTaskId?: string;
@@ -154,151 +153,11 @@ export type CanvasConnection = {
     toNodeId: string;
 };
 
-export type CanvasAssistantReference = {
-    id: string;
-    type: CanvasNodeType;
-    title: string;
-    label?: string;
-    dataUrl?: string;
-    url?: string;
-    storageKey?: string;
-    mimeType?: string;
-    text?: string;
-};
-
 export type InsertAssetPayload =
     | { kind: "text"; content: string; title: string; assetId?: string; source?: "asset" | "library" }
     | { kind: "image"; dataUrl: string; title: string; storageKey?: string; assetId?: string; width?: number; height?: number; bytes?: number; mimeType?: string; source?: "asset" | "library" }
     | { kind: "video"; url: string; title: string; storageKey?: string; assetId?: string; width?: number; height?: number; bytes?: number; mimeType?: string; source?: "asset" | "library" }
     | { kind: "audio"; url: string; title: string; storageKey?: string; assetId?: string; bytes?: number; mimeType?: string; durationMs?: number; source?: "asset" | "library" };
-
-export type PendingAgentAsset = {
-    nodeId: string;
-    payload: InsertAssetPayload;
-    reference: CanvasAssistantReference;
-};
-
-export type CanvasPendingAgentRequest = {
-    prompt: string;
-    assets: PendingAgentAsset[];
-    skills: CanvasAgentSkillSelection[];
-};
-
-export type CanvasAssistantImage = {
-    id: string;
-    dataUrl: string;
-    storageKey?: string;
-    prompt: string;
-    source?: "asset" | "library";
-};
-
-export type CanvasAgentSkillSelection = {
-    id: string;
-    name: string;
-    source: "system" | "user";
-};
-
-export const MAX_CANVAS_AGENT_SKILLS = 5;
-
-export type CanvasAgentPhase =
-    | "intake"
-    | "concept"
-    | "script"
-    | "breakdown"
-    | "references"
-    | "storyboard"
-    | "video"
-    | "audio"
-    | "review"
-    | "complete";
-
-export type CanvasAgentConfig = {
-    mode?: "api" | "codex";
-    codexModel?: string;
-    codexEffort?: string;
-    textApiMode: "chat" | "responses";
-    textStreaming?: boolean;
-    textReasoningEnabled?: boolean;
-    autoGenerateMedia: boolean;
-    imageQuality: string;
-    imageSize: string;
-    videoQuality: string;
-    videoSize: string;
-};
-
-export type CanvasAgentState = {
-    phase: CanvasAgentPhase;
-    brief?: string;
-    targetDurationSeconds?: number;
-    approvedPlan?: string;
-    approvedNodeIds: string[];
-    referenceNodeIds: string[];
-    pendingTaskIds: string[];
-    completedTaskIds: string[];
-};
-
-export type CanvasAgentContent =
-    | string
-    | Array<
-        | { type: "text"; text: string }
-        | { type: "image_url"; image_url: { url: string } }
-    >;
-
-export type CanvasAgentToolCall = {
-    id: string;
-    name: string;
-    arguments: Record<string, unknown>;
-    argumentsError?: string;
-};
-
-export type CanvasAgentProtocolMessage =
-    | { role: "user" | "system"; content: CanvasAgentContent; contextCompaction?: string }
-    | { role: "assistant"; content?: string; reasoningContent?: string; responseItems?: unknown[]; toolCalls?: CanvasAgentToolCall[] }
-    | { role: "tool"; content: string; toolCallId: string; name: string };
-
-export type CanvasAssistantMessageStatus = "thinking" | "running" | "waiting" | "success" | "error";
-
-export type CanvasAssistantQuestion = {
-    question: string;
-    options: string[];
-};
-
-export type CanvasAssistantMessage = {
-    id: string;
-    role: "user" | "assistant";
-    text: string;
-    questions?: CanvasAssistantQuestion[];
-    status?: CanvasAssistantMessageStatus;
-    activity?: string;
-    reasoning?: string;
-    references?: CanvasAssistantReference[];
-    images?: CanvasAssistantImage[];
-    skills?: CanvasAgentSkillSelection[];
-    skillsSelected?: boolean;
-};
-
-export type CanvasAgentJsonFallbackMode = "structured-json" | "prompt-json";
-export type CanvasAgentToolMode = "native" | CanvasAgentJsonFallbackMode;
-
-export type CanvasAgentContextUsage = { tokens: number; contextWindow?: number | null; threadId?: string };
-
-export type CanvasAssistantSession = {
-    provider?: "api" | "codex";
-    codexThreadId?: string;
-    codexServiceId?: string;
-    id: string;
-    title: string;
-    messages: CanvasAssistantMessage[];
-    agentState: CanvasAgentState;
-    protocolMessages: CanvasAgentProtocolMessage[];
-    jsonToolFallbackKey?: string;
-    jsonToolFallbackMode?: CanvasAgentJsonFallbackMode;
-    activeSkills?: CanvasAgentSkillSelection[];
-    contextCheckpoint?: string;
-    contextUsage?: CanvasAgentContextUsage;
-    createdAt: string;
-    updatedAt: string;
-};
 
 export type ConnectionHandle = {
     nodeId: string;

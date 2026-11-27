@@ -51,7 +51,6 @@ type AICallLogInput struct {
 	ChannelName     string `json:"channelName"`
 	Status          int    `json:"status"`
 	DurationMs      int64  `json:"durationMs"`
-	Credits         float64 `json:"credits"`
 	RequestBody     string `json:"requestBody"`
 	ResponseBody    string `json:"responseBody"`
 	Error           string `json:"error"`
@@ -78,7 +77,6 @@ func SaveAICallLog(input AICallLogInput) {
 		Status:          input.Status,
 		Failed:          failed,
 		DurationMs:      input.DurationMs,
-		Credits:         normalizeCredits(input.Credits),
 		RequestBody:     truncateLogText(input.RequestBody, aiLogRequestTextLimit),
 		ResponseBody:    responseBody,
 		Error:           truncateLogText(errorText, aiLogErrorTextLimit),

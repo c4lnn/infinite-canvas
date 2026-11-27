@@ -1,0 +1,34 @@
+# Tasks
+
+## 1. 移除 ComfyUI Bridge 构建产物与数据库工作流模型
+
+- [x] 1.1 移除容器与前端构建中的 ComfyUI Bridge 编译链路：修改 `Dockerfile` 删除 `bridge-build` 阶段、`COPY --from=bridge-build` 与 `CANVAS_PREBUILT_BRIDGE=1`，修改 `web/package.json` 移除 `build:bridge` 并将 `build` 改为 `next build`，删除 `canvas-agent/scripts/build-comfy-bridge.ts`、`canvas-agent/native/comfy-bridge/` 目录及本地残留的 `web/public/InfiniteCanvas-ComfyBridge*` 文件；验证保留 `canvas-agent` 中的 Codex/MCP 文件（`package.json`、`index.mjs`、`codex.mjs`、`README.md`、`.codex-plugin/`、`.mcp.json`、`skills/`）且后续构建不再编译 Go Bridge 二进制
+- [x] 1.2 删除后端工作流与 Bridge 数据库模型和仓库：删除 `model/comfy_bridge.go`、`model/workflow.go`、`repository/comfy_bridge.go`、`repository/workflow.go`、`repository/workflow_task.go`，并从 `repository/db.go` 的 `AutoMigrate` 移除 `&model.CreativeWorkflow{}`、`&model.ComfyBridge{}`、`&model.ComfyBridgeRequest{}`；运行 `go test ./model/... ./repository/...`（或结合任务 2.4 在依赖同步清理后运行）验证编译与测试通过
+- [x] 1.3 从共享任务模型与数据文档移除 `WorkflowRef`：修改 `model/canvas_image_task.go`、`model/canvas_audio_task.go` 与 `model/video_task.go` 删除 `WorkflowRef` 字段，同步更新 `docs/backend/backend-database.md` 与 `docs/backend/canvas-data-structure.md` 移除 `comfy_bridges`、`comfy_bridge_requests`、`creative_workflows` 表及 `workflow_ref` / `workflowChannels` 说明；确认 `go vet ./model/...` 通过且文档无过期工作流定义
+
+## 2. 拆除后端工作流执行、路由与系统设置接口
+
+- [x] 2.1 删除后端工作流服务、处理器与后台轮询器：删除 `handler/{comfy_bridge,runninghub_workflow,workflow,workflow_task}.go`、`service/{comfy_bridge,runninghub_execution,runninghub_fields,runninghub_workflow,workflow,workflow_agent,workflow_mapping,workflow_mapping_test,workflow_resolve,workflow_task}.go`，从 `main.go` 移除 `service.WakeComfyBridgePoller()`，从 `service/user_data.go` 的 `SyncCapabilities` 移除 `"workflows": true`（保留 `handler/autodl.go` 与 `service/autodl.go`）；确认无未解析的工作流包内引用
+- [x] 2.2 清理共享任务、任务停止与路由里的工作流分支：更新 `service/{canvas_image_task,canvas_audio_task,video_task}.go` 移除 `WorkflowRef` 入参/返回字段、`InsertWorkflowTask` 分支与 `ListDueRunningHubWorkflowTasks` 轮询循环，更新 `repository/canvas_task_stop.go`、`service/canvas_task_stop.go` 与 `handler/canvas_task.go` 去掉 `workflow bool` 参数和 `ComfyBridgeRequest` 清理，从 `router/router.go` 移除 `/v1/workflows*`、`/v1/workflow-providers/runninghub/inspect`、`/api/v1` 等对应的 `workflow-tasks*`、`comfy-bridges*`、`/admin/workflow-providers/runninghub/inspect`、`/admin/comfy-bridges*` 及 `/bridge/comfy/*` 路由
+- [x] 2.3 收敛 `settings` 模型、服务与系统配置文档：修改 `model/setting.go` 与 `service/settings.go`，从 `PrivateSetting` 移除 `Channels []ModelChannel`，从 `PublicModelChannelSetting` 移除 `AvailableWorkflows` 与 `Channels`，从 `SystemPromptSetting` 移除 `Workflow`/`WorkflowAgent`（保留 `Image`/`Video`/`Text`），从 `ModelChannel` 移除 `UploadAPIKey`/`BridgeID`/`ComfyURL`/`WorkflowDir`/`Workflows` 并删除 `WorkflowFieldMapping`/`WorkflowEntry`/`WorkflowSummary`/`PublicModelChannelInfo`，同时删除渠道密钥掩码与协议判断死代码；同步更新 `docs/backend/system-settings.md` 移除 `availableWorkflows`、`channels`、`workflow`/`workflowAgent` 提示词及 RunningHub/ComfyUI 说明
+- [x] 2.4 更新并运行后端单元测试：更新 `service/settings_test.go` 验证公开设置仅含 `image`/`video`/`text` 系统提示词与基础存储字段、私有设置不输出 `channels` 且保存时忽略历史 JSON `channels`，更新 `router/router_auth_test.go` 断言 `/api/v1/workflows`、`/api/v1/workflows/agent-draft`、`/api/v1/workflow-providers/runninghub/inspect`、`/api/v1/workflow-tasks`、`/api/v1/comfy-bridges`、`/api/admin/workflow-providers/runninghub/inspect`、`/api/admin/comfy-bridges` 与 `/api/bridge/comfy/poll` 等路由返回 `404`；运行 `go test ./...` 全部通过且确认 `/api/ai/autodl/workflows` 未受影响
+
+## 3. 清理前端工作流页面、配置存储与创作工作台分支
+
+- [x] 3.1 删除前端工作流页面、组件、工具库与本地通道存储：删除 `web/src/app/(user)/workflows/`、`web/src/components/workflows/`（含 `creative-workflow-workspace.tsx`）、`web/src/components/workflow/`、`web/src/lib/{comfy-workflow-json,workflow-channel,workflow-field-options}.ts`、`web/src/services/api/{comfy-bridge,runninghub,workflow-generation}.ts` 与 `web/src/services/workflow-channel-storage.ts`；通过全库检索确认无残余 import 引用
+- [x] 3.2 清理模型通道枚举、全局状态 store 与启动初始化同步：修改 `web/src/lib/model-channel.ts`（并更新 `web/src/lib/model-channel.test.ts`）移除 `"runninghub"`、`"comfyui"` 与 `isWorkflowProtocol`；修改 `web/src/stores/use-config-store.ts` 删除 `imageWorkflowRef`/`videoWorkflowRef`/`audioWorkflowRef`/`workflowSyncTouched`/`systemPrompts.{workflow,workflowAgent}`/`comfyUrl`/`workflowDir`/`workflowSummaries`/`publicChannels` 等工作流字段并在 `merge` 中剥离旧持久化缓存中的工作流字段，简化 `normalizeLocalChannels` 仅保留 `SUB2API_CHANNEL_PREFIX`；修改 `web/src/components/layout/{app-config-modal,client-root-init}.tsx`、`web/src/services/api/user-config.ts` 与 `web/src/services/image-storage.ts` 移除 `workflowChannels` 同步逻辑及 `comfyOutputStorageKey`/`isComfyImageSource`；运行 `bun test src/lib/model-channel.test.ts` 验证通过
+- [x] 3.3 拆除 `ModelPicker`、画布及生图/视频创作台的工作流执行分支：修改 `web/src/components/model-picker.tsx` 仅展示当前用户已启用 Sub2API API Key 模型；修改 `web/src/app/(user)/image/page.tsx` 移除悬浮工作流按钮、`<CreativeWorkflowWorkspace />` 抽屉及 `submitWorkflowTask`/`getWorkflowTask`；修改 `web/src/app/(user)/video/page.tsx` 移除 `providerWorkflowRef`/`videoWorkflowRef`/`submitWorkflowTask`/`workflowRef` 分支；修改 `web/src/app/(user)/canvas/types.ts`、`web/src/app/(user)/canvas/[id]/canvas-client-page.tsx`、`web/src/app/(user)/canvas/components/{canvas-node-prompt-panel,canvas-config-node-panel}.tsx` 与 `web/src/services/api/{canvas-tasks,image,video}.ts` 移除 `workflowRef`、`submitCanvasWorkflowTask`、`workflow` 停止参数、`"工作流"` 标识及工作流生图/生视频/生音频分支；在 `web/` 下运行 TypeScript 类型检查（`bunx tsc --noEmit`）确认全部通过且 `use-autodl-workflow.ts` 保留完整
+
+## 4. 收敛管理后台系统设置界面与项目进度文档
+
+- [x] 4.1 简化管理后台系统设置 API 类型与 `/admin/settings` 页面：修改 `web/src/services/api/admin.ts` 移除 `AdminWorkflow*`、`availableWorkflows`、`channels` 及 `workflow`/`workflowAgent` 提示词类型；修改 `web/src/app/(admin)/admin/settings/page.tsx` 公开配置标签页仅保留「生图系统提示词」「视频系统提示词」「文本/问答系统提示词」（及基础存储开关），私有配置标签页仅保留「提示词定时同步」「AI 调用日志」「数据存储（S3/R2、WebDAV）」卡片，移除「新增工作流渠道」按钮、渠道表格与编辑抽屉；运行 `bunx tsc --noEmit`（或前端测试与构建前校验）确认页面与 API 类型无错误
+- [x] 4.2 更新进度与变更日志文档：更新 `docs/progress/pending-test.md`、`docs/progress/todo.md` 与 `CHANGELOG.md`（在 `Unreleased` 中归纳本次移除两套工作流及收敛系统设置的变更）；对仓库执行文本检索确认除 `AutoDL` 适配外无遗留工作流引用
+
+## 5. 全栈镜像重建与端到端联调验收
+
+- [x] 5.1 重建本地镜像并验证无 ComfyUI Bridge 产物：在 `web/` 运行 `bun run build` 验证不调用 Go Bridge 交叉编译，随后执行 `docker build -t infinite-canvas:local .` 并重建运行本地 `infinite-canvas` 容器接入现有 `http://localhost:8888`（Caddy + `sub2api-dev`）；确认容器内 `/app/web/public` 不包含 `InfiniteCanvas-ComfyBridge*` 文件，且 `canvas-agent` Codex/MCP 入口文件完整存在
+- [x] 5.2 在 `http://localhost:8888` 执行 HTTP 与 Chrome CDP 端到端验收：验证 `/workflows` 与所有已移除工作流/RunningHub/Bridge 接口均返回 `404`；验证 `GET /api/settings` 响应仅包含 `image`/`video`/`text` 提示词及存储公开标识且无 `availableWorkflows`/`channels`；通过 Chrome CDP 登录检查生图工作台（无悬浮工作流按钮/抽屉）、画布与创作台 `ModelPicker`（仅展示启用 Sub2API Key 模型）、`/admin/settings`（公开与私有标签页无工作流提示词、无渠道表及保存 JSON 忽略历史 `channels`），并验证通过 Sub2API Key 发起生图任务正常返回且无控制台报错
+
+## Workflow follow-up
+
+- 归档顺序应先归档此前未归档的前置变更（`remove-ads-and-upstream-links`、`sub2api-embedded-auth`、`remove-credits-billing`），最后再归档 `remove-workflows`，使主规格目录 `openspec/specs/` 干净收敛到无工作流状态。

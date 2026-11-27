@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
@@ -48,34 +49,6 @@ type aiProtocolAdapter struct {
 // HTTP 混合钩子留在原 handler 包边界，避免 service 反向依赖 handler。
 // 表只初始化一次；每阶段只执行自身钩子，bool 表示停止匹配，不表示字段是否改变。
 var builtinAIProtocols = []aiProtocolAdapter{
-	{
-		id: service.ModelChannelProtocolTokenDance,
-		path: func(channel model.ModelChannel, _ string, path string) (string, bool) {
-			if !service.IsTokenDanceChannel(channel) {
-				return path, false
-			}
-			if strings.HasPrefix(path, "/videos/") && !strings.HasSuffix(path, "/content") {
-				protocol, taskID, ok := parseTokenDanceTaskID(strings.TrimPrefix(path, "/videos/"))
-				if ok {
-					return tokenDancePollPath(protocol, taskID), true
-				}
-			}
-			return path, true
-		},
-		prepare: prepareTokenDanceRequest,
-		videoResponse: func(payload []byte, request *http.Request, channel model.ModelChannel, modelName string, status bool) ([]byte, bool) {
-			return transformTokenDanceVideoResponse(payload, request, channel, modelName, status)
-		},
-		videoError: func(payload []byte, channel model.ModelChannel, _ string, _ bool) string {
-			if !service.IsTokenDanceChannel(channel) {
-				return ""
-			}
-			return tokenDancePayloadError(payload)
-		},
-		uploads: func(model.ModelChannel, map[string]bool) (map[string]directAIUpload, error) {
-			return nil, nil
-		},
-	},
 	{
 		id: service.ModelChannelProtocolAutoDL,
 		path: func(channel model.ModelChannel, modelName string, path string) (string, bool) {
@@ -349,10 +322,27 @@ var builtinAIProtocols = []aiProtocolAdapter{
 	{
 		id: service.ModelChannelProtocolGrok2API,
 		path: func(channel model.ModelChannel, modelName string, path string) (string, bool) {
-			if strings.EqualFold(strings.TrimSpace(channel.Protocol), service.ModelChannelProtocolGrok2API) && (strings.EqualFold(strings.TrimSpace(modelName), "grok-imagine-video") || strings.EqualFold(strings.TrimSpace(modelName), "grok-imagine-video-1.5")) && path == "/videos" {
+			if !strings.EqualFold(strings.TrimSpace(channel.Protocol), service.ModelChannelProtocolGrok2API) {
+				return path, false
+			}
+			if path == "/audio/speech" && (strings.TrimSpace(modelName) == "" || service.IsSub2APIAudioModel(modelName, "grok")) {
+				return "/tts", true
+			}
+			if (strings.EqualFold(strings.TrimSpace(modelName), "grok-imagine-video") || strings.EqualFold(strings.TrimSpace(modelName), "grok-imagine-video-1.5")) && path == "/videos" {
 				return "/videos/generations", true
 			}
 			return path, false
+		},
+		prepare: func(input aiProtocolRequest) (aiProtocolRequest, bool, error) {
+			if input.mode != aiProtocolProxyRequest || !strings.EqualFold(strings.TrimSpace(input.channel.Protocol), service.ModelChannelProtocolGrok2API) || input.endpoint != "/audio/speech" || (strings.TrimSpace(input.modelName) != "" && !service.IsSub2APIAudioModel(input.modelName, "grok")) {
+				return input, false, nil
+			}
+			input.failureLabel = "Grok TTS"
+			input.path = "/tts"
+			normalized, contentType, err := normalizeGrokTTSBody(input.body, input.contentType, input.modelName)
+			input.body = normalized
+			input.contentType = contentType
+			return input, true, err
 		},
 	},
 	{
@@ -462,4 +452,46 @@ func allAIProtocolImageResults(modelName string) bool {
 		}
 	}
 	return false
+}
+
+func normalizeGrokTTSBody(body []byte, contentType string, modelName string) ([]byte, string, error) {
+	var payload map[string]any
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, contentType, errors.New("Grok TTS 请求参数格式无效")
+	}
+	text := firstNonEmpty(
+		strings.TrimSpace(toStringSafe(payload["text"])),
+		strings.TrimSpace(toStringSafe(payload["input"])),
+		strings.TrimSpace(toStringSafe(payload["prompt"])),
+	)
+	if text == "" {
+		return nil, contentType, errors.New("Grok TTS 缺少输入文本")
+	}
+	voiceID := firstNonEmpty(
+		strings.TrimSpace(toStringSafe(payload["voice_id"])),
+		strings.TrimSpace(toStringSafe(payload["voice"])),
+		"eve",
+	)
+	language := firstNonEmpty(strings.TrimSpace(toStringSafe(payload["language"])), "auto")
+	out := map[string]any{
+		"model":    firstNonEmpty(strings.TrimSpace(modelName), strings.TrimSpace(toStringSafe(payload["model"])), "grok-voice-latest"),
+		"text":     text,
+		"input":    text,
+		"voice_id": voiceID,
+		"language": language,
+	}
+	if outputFormat, ok := payload["output_format"].(map[string]any); ok && len(outputFormat) > 0 {
+		out["output_format"] = outputFormat
+	} else {
+		codec := strings.ToLower(firstNonEmpty(strings.TrimSpace(toStringSafe(payload["response_format"])), "mp3"))
+		out["output_format"] = map[string]any{"codec": codec}
+	}
+	if speed, ok := payload["speed"]; ok && speed != nil {
+		out["speed"] = speed
+	}
+	encoded, err := json.Marshal(out)
+	if err != nil {
+		return nil, contentType, err
+	}
+	return encoded, "application/json", nil
 }

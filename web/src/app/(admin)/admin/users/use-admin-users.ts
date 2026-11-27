@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { App } from "antd";
 
-import { adjustAdminUserCredits, deleteAdminUser, fetchAdminUsers, saveAdminUser, type AdminUser } from "@/services/api/admin";
+import { deleteAdminUser, fetchAdminUsers, saveAdminUser, type AdminUser } from "@/services/api/admin";
 import { useUserStore } from "@/stores/use-user-store";
 
 const defaultPageSize = 10;
@@ -26,10 +26,10 @@ export function useAdminUsers() {
     });
 
     const saveMutation = useMutation({
-        mutationFn: (user: Partial<AdminUser> & { password?: string }) => saveAdminUser(token, user),
-        onSuccess: async (_, user) => {
+        mutationFn: (user: Partial<AdminUser>) => saveAdminUser(token, user),
+        onSuccess: async () => {
             await queryClient.invalidateQueries({ queryKey: ["admin", "users"] });
-            message.success(user.id ? "用户已保存" : "用户已新增");
+            message.success("用户已保存");
         },
         onError: (error) => message.error(error instanceof Error ? error.message : "保存失败"),
     });
@@ -41,15 +41,6 @@ export function useAdminUsers() {
             message.success("用户已删除");
         },
         onError: (error) => message.error(error instanceof Error ? error.message : "删除失败"),
-    });
-
-    const creditMutation = useMutation({
-        mutationFn: ({ id, credits }: { id: string; credits: number }) => adjustAdminUserCredits(token, id, credits),
-        onSuccess: async () => {
-            await queryClient.invalidateQueries({ queryKey: ["admin", "users"] });
-            message.success("算力点已调整");
-        },
-        onError: (error) => message.error(error instanceof Error ? error.message : "调整失败"),
     });
 
     useEffect(() => {
@@ -76,14 +67,13 @@ export function useAdminUsers() {
         page,
         pageSize,
         total: data?.total || 0,
-        isLoading: query.isFetching || saveMutation.isPending || deleteMutation.isPending || creditMutation.isPending,
+        isLoading: query.isFetching || saveMutation.isPending || deleteMutation.isPending,
         searchUsers: (value = keyword) => updateFilters({ keyword: value }),
         changePage: (value: number) => updateFilters({ page: value }),
         changePageSize: (value: number) => updateFilters({ pageSize: value }),
         resetFilters: () => updateFilters({ keyword: "", page: 1, pageSize: defaultPageSize }),
         refreshUsers: () => query.refetch(),
-        saveUser: (user: Partial<AdminUser> & { password?: string }) => saveMutation.mutateAsync(user),
-        adjustCredits: (id: string, credits: number) => creditMutation.mutateAsync({ id, credits }),
+        saveUser: (user: Partial<AdminUser>) => saveMutation.mutateAsync(user),
         deleteUser: (id: string) => deleteMutation.mutateAsync(id),
     };
 }

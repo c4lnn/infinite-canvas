@@ -35,8 +35,20 @@ func writeJSONWithStatus(w http.ResponseWriter, status int, value any) {
 
 func FailError(w http.ResponseWriter, err error) {
 	log.Printf("request failed: %v", err)
+	status := http.StatusOK
+	if statusErr, ok := err.(interface{ HTTPStatus() int }); ok && statusErr.HTTPStatus() > 0 {
+		status = statusErr.HTTPStatus()
+	}
 	if safe, ok := err.(interface{ SafeMessage() string }); ok {
+		if status != http.StatusOK {
+			FailWithStatus(w, status, safe.SafeMessage())
+			return
+		}
 		Fail(w, safe.SafeMessage())
+		return
+	}
+	if status != http.StatusOK {
+		FailWithStatus(w, status, "操作失败")
 		return
 	}
 	Fail(w, "操作失败")

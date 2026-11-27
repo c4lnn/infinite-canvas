@@ -1,12 +1,23 @@
+import { withBasePath } from "@/constant/env";
 import { readFileAsDataUrl } from "@/lib/image-utils";
 import { audioMimeType } from "@/lib/audio-generation";
-import { modelChannelAttributionHeaders } from "@/lib/model-channel";
 import { translationPrograms, translationVariableNames, type TranslationVariables } from "@/lib/channel-parameter-translation";
 import { channelIdForActiveModel, localChannelForActiveModel, type AiConfig } from "@/stores/use-config-store";
 import { useChannelTranslationStore } from "@/stores/use-channel-translation-store";
 import { useUserStore } from "@/stores/use-user-store";
 import { uploadMediaFile } from "@/services/file-storage";
-import { WorkflowRequestError } from "./workflow-generation";
+
+export class RetryableRequestError extends Error {
+    status?: number;
+    retryable: boolean;
+
+    constructor(message: string, status?: number, retryable = false) {
+        super(message);
+        this.name = "RetryableRequestError";
+        this.status = status;
+        this.retryable = retryable;
+    }
+}
 
 export type TranslationInput = { kind: "image" | "video" | "audio"; variables: TranslationVariables };
 export type MatchedTranslation = { channelId: string; source: string; timeout: number; accountProxy: boolean };
@@ -137,7 +148,7 @@ export class BrowserParameterTranslation {
             url.searchParams.delete(name);
             for (const item of Array.isArray(value) ? (value.length ? value : [""]) : [value]) url.searchParams.append(name, text(item));
         }
-        const headers = new Headers(Object.fromEntries(Object.entries(modelChannelAttributionHeaders(channel?.protocol || "")).filter((entry): entry is [string, string] => typeof entry[1] === "string")));
+        const headers = new Headers();
         if (!common || typeof common !== "object" || Array.isArray(common) || (plan.headers && (typeof plan.headers !== "object" || Array.isArray(plan.headers)))) throw new Error("headers 必须是字段对象");
         for (const [name, value] of Object.entries(common)) headers.set(name, text(value));
         const authNames = ["authorization", "x-api-key", "x-goog-api-key"];
@@ -187,7 +198,7 @@ export class BrowserParameterTranslation {
             }
             payload = blob ? (json ? await blob.text() : null) : await response.text();
         } catch (error) {
-            if (this.input.kind === "video" && query && error instanceof Error && (signal.reason?.name === "TimeoutError" || !signal.aborted && error.name !== "AbortError")) throw new WorkflowRequestError(error.message, undefined, true);
+            if (this.input.kind === "video" && query && error instanceof Error && (signal.reason?.name === "TimeoutError" || !signal.aborted && error.name !== "AbortError")) throw new RetryableRequestError(error.message, undefined, true);
             throw error;
         }
         const mime = response.headers.get("Content-Type") || `${this.input.kind}/${this.input.kind === "audio" ? "mpeg" : this.input.kind === "image" ? "png" : "mp4"}`;
@@ -203,7 +214,7 @@ export class BrowserParameterTranslation {
         if (!response.ok) {
             const error = await this.evaluate<unknown>({ action: "error", data });
             const message = error ? (typeof error === "string" ? error : JSON.stringify(error)) : `请求失败（${response.status}）`;
-            throw this.input.kind === "video" && query && response.status === 429 ? new WorkflowRequestError(message, 429, true) : new Error(message);
+            throw this.input.kind === "video" && query && response.status === 429 ? new RetryableRequestError(message, 429, true) : new Error(message);
         }
         if (blob && payload !== null) {
             const error = await this.evaluate<unknown>({ action: "error", data });
@@ -277,7 +288,7 @@ export async function executeParameterTranslation(config: AiConfig, match: Match
     if (match.accountProxy) {
         const timeout = AbortSignal.timeout(match.timeout * 1000);
         const endpoint = input.kind === "audio" ? "/audio/speech" : Array.isArray(input.variables.images) && input.variables.images.length ? "/images/edits" : "/images/generations";
-        const response = await fetch(`/api/v1${endpoint}`, { method: "POST", headers: translationHeaders(config, match), body: JSON.stringify(translationBody(config, input)), signal: signal ? AbortSignal.any([timeout, signal]) : timeout });
+        const response = await fetch(withBasePath(`/api/v1${endpoint}`), { method: "POST", headers: translationHeaders(config, match), body: JSON.stringify(translationBody(config, input)), signal: signal ? AbortSignal.any([timeout, signal]) : timeout });
         const data = response.headers.get("Content-Type")?.includes("json") ? await response.json() : await response.blob();
         if (!response.ok || (data.code && data.code !== 0)) throw new Error(data.msg || data.error?.message || `请求失败（${response.status}）`);
         const urls = data instanceof Blob ? [await readFileAsDataUrl(new File([data], "media", { type: data.type }))] : translationMediaURLs(data, input.kind);

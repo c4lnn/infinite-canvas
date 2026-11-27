@@ -11,8 +11,6 @@ type CanvasImageTask struct {
 	ChannelID       string   `json:"channelId" gorm:"size:191"`
 	UserChannelID   string   `json:"userChannelId" gorm:"size:191"`
 	ChannelName     string   `json:"channelName" gorm:"size:191"`
-	WorkflowRef     string   `json:"workflowRef,omitempty" gorm:"type:text"`
-	Credits         float64  `json:"credits,omitempty" gorm:"type:decimal(20,2)"`
 	Status          string   `json:"status" gorm:"size:32;index:idx_canvas_image_tasks_status_completed_at,priority:1;index:idx_canvas_image_tasks_user_source_status_created_at,priority:3"`
 	Progress        int      `json:"progress"`
 	Prompt          string   `json:"prompt" gorm:"type:text"`

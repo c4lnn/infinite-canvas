@@ -1,9 +1,5 @@
-import type { ModelChannelProtocol } from "@/lib/model-channel";
-import type { ModelCapabilities } from "@/stores/use-config-store";
-import type { WorkflowEntry, WorkflowSummary } from "@/lib/workflow-channel";
 import { apiDelete, apiGet, apiPost, compactApiParams } from "@/services/api/request";
 import type { Prompt, PromptListResponse } from "@/services/api/prompts";
-import type { AgentSkill, AgentSkillFile } from "@/services/api/agent-skills";
 
 export type AdminPromptCategory = {
     category: string;
@@ -21,8 +17,6 @@ export type AdminUser = {
     displayName: string;
     avatarUrl: string;
     role: "user" | "admin";
-    credits: number;
-    linuxDoId: string;
     status: "active" | "ban";
     lastLoginAt: string;
     createdAt: string;
@@ -31,24 +25,6 @@ export type AdminUser = {
 
 export type AdminUserListResponse = {
     items: AdminUser[];
-    total: number;
-};
-
-export type AdminCreditLog = {
-    id: string;
-    userId: string;
-    userDisplayName: string;
-    type: string;
-    amount: number;
-    balance: number;
-    relatedId: string;
-    remark: string;
-    extra: string;
-    createdAt: string;
-};
-
-export type AdminCreditLogListResponse = {
-    items: AdminCreditLog[];
     total: number;
 };
 
@@ -62,28 +38,12 @@ export async function fetchAdminUsers(token: string, query: AdminUserQuery = {})
     return apiGet<AdminUserListResponse>("/api/admin/users", compactApiParams(query), token);
 }
 
-export async function saveAdminUser(token: string, user: Partial<AdminUser> & { password?: string }) {
+export async function saveAdminUser(token: string, user: Partial<AdminUser>) {
     return apiPost<AdminUser>("/api/admin/users", user, token);
-}
-
-export async function adjustAdminUserCredits(token: string, id: string, credits: number) {
-    return apiPost<AdminUser>(`/api/admin/users/${encodeURIComponent(id)}/credits`, { credits }, token);
 }
 
 export async function deleteAdminUser(token: string, id: string) {
     return apiDelete<boolean>(`/api/admin/users/${encodeURIComponent(id)}`, token);
-}
-
-export async function fetchAdminCreditLogs(token: string, query: AdminUserQuery & { date?: string } = {}) {
-    return apiGet<AdminCreditLogListResponse>("/api/admin/credit-logs", compactApiParams(query), token);
-}
-
-export async function saveAdminCreditLog(token: string, log: Partial<AdminCreditLog>) {
-    return apiPost<AdminCreditLog>("/api/admin/credit-logs", log, token);
-}
-
-export async function deleteAdminCreditLog(token: string, id: string) {
-    return apiDelete<boolean>(`/api/admin/credit-logs/${encodeURIComponent(id)}`, token);
 }
 
 export async function fetchAdminPromptCategories(token: string) {
@@ -142,22 +102,6 @@ export async function deleteAdminPrompts(token: string, ids: string[]) {
     return apiPost<boolean>("/api/admin/prompts/batch-delete", { ids }, token);
 }
 
-export function fetchAdminAgentSkills(token: string) {
-    return apiGet<AgentSkill[]>("/api/admin/agent-skills", undefined, token);
-}
-
-export function saveAdminAgentSkill(token: string, skill: Partial<AgentSkill>) {
-    return apiPost<AgentSkill>("/api/admin/agent-skills", skill, token);
-}
-
-export function fetchAdminAgentSkillFiles(token: string, id: string) {
-    return apiGet<AgentSkillFile[]>(`/api/admin/agent-skills/${encodeURIComponent(id)}/files`, undefined, token);
-}
-
-export function deleteAdminAgentSkill(token: string, id: string) {
-    return apiDelete<boolean>(`/api/admin/agent-skills/${encodeURIComponent(id)}`, token);
-}
-
 export type AdminAssetQuery = {
     keyword?: string;
     type?: string;
@@ -178,76 +122,17 @@ export async function deleteAdminAsset(token: string, id: string) {
     return apiDelete<boolean>(`/api/admin/assets/${encodeURIComponent(id)}`, token);
 }
 
-export type AdminModelChannel = {
-    id: string;
-    protocol: ModelChannelProtocol;
-    name: string;
-    baseUrl: string;
-    apiKey: string;
-    models: string[];
-    modelCapabilities?: ModelCapabilities;
-    parameterTranslation?: string;
-    weight: number;
-    timeout: number;
-    enabled: boolean;
-    remark: string;
-    uploadApiKey?: string;
-    bridgeId?: string;
-    comfyUrl?: string;
-    workflowDir?: string;
-    workflows?: WorkflowEntry[];
-};
-
 export type AdminPublicModelChannelSettings = {
-    availableModels: string[];
-    availableWorkflows: string[];
-    modelCosts: AdminModelCost[];
-    channels: AdminPublicModelChannelInfo[];
-    defaultModel: string;
-    defaultImageModel: string;
-    defaultVideoModel: string;
-    defaultTextModel: string;
     systemPrompt: string;
     systemPrompts: {
         image: string;
         video: string;
         text: string;
-        workflow: string;
-        workflowAgent: string;
     };
-    allowCustomChannel: boolean;
-    allowUserRemoteChannel: boolean;
-};
-
-export type AdminModelCost = {
-    model: string;
-    resolution?: string;
-    credits: number;
-};
-
-export type AdminPublicModelChannelInfo = {
-	parameterTranslationModels?: string[];
-    id: string;
-    protocol: AdminModelChannel["protocol"];
-    name: string;
-    baseUrl: string;
-    models: string[];
-    modelCapabilities?: ModelCapabilities;
-    weight: number;
-    timeout: number;
-    enabled: boolean;
-    remark: string;
-    workflows?: WorkflowSummary[];
 };
 
 export type AdminPublicSettings = {
     modelChannel: AdminPublicModelChannelSettings;
-    auth: {
-        allowRegister: boolean;
-        linuxDo: {
-            enabled: boolean;
-        };
-    };
     storage: {
         mode: string;
         allowUserProvider: boolean;
@@ -278,7 +163,6 @@ export type AdminStorageProvider = {
 };
 
 export type AdminPrivateSettings = {
-    channels: AdminModelChannel[];
     promptSync: {
         enabled: boolean;
         cron: string;
@@ -289,12 +173,6 @@ export type AdminPrivateSettings = {
             enabled: boolean;
             retentionDays: number;
             cron: string;
-        };
-    };
-    auth: {
-        linuxDo: {
-            clientId: string;
-            clientSecret: string;
         };
     };
     storage: {
@@ -324,7 +202,6 @@ export type AdminAICallLog = {
     status: number;
     failed: boolean;
     durationMs: number;
-    credits: number;
     requestBody: string;
     responseBody: string;
     error: string;
@@ -355,20 +232,6 @@ export async function fetchAdminSettings(token: string) {
 
 export async function saveAdminSettings(token: string, settings: AdminSettings) {
     return apiPost<AdminSettings>("/api/admin/settings", settings, token);
-}
-
-export type AdminChannelActionRequest = {
-    index?: number;
-    channel: AdminModelChannel;
-    model?: string;
-};
-
-export async function fetchChannelModels(token: string, payload: AdminChannelActionRequest) {
-    return apiPost<string[]>("/api/admin/settings/channel-models", payload, token);
-}
-
-export async function testChannelModel(token: string, payload: AdminChannelActionRequest) {
-    return apiPost<string>("/api/admin/settings/channel-test", payload, token);
 }
 
 export type StorageCapacityResult = {

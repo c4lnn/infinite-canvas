@@ -1,18 +1,11 @@
 "use client";
 
-import { App, Button, Form, Input, Modal, Radio, Segmented, Select, Switch } from "antd";
-import dynamic from "next/dynamic";
-import { useEffect, useRef, useState } from "react";
+import { Alert, App, Button, Checkbox, Form, Input, Modal, Radio, Select, Switch, Tag } from "antd";
+import { ExternalLink, RefreshCw } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
-import { ChannelModelSelectorModal } from "@/components/channel-model-selector-modal";
-import type { WorkflowChannelSettings } from "@/components/workflow/workflow-channel-pane";
 import { GrokTtsVoiceSelect } from "@/components/grok-tts-voice-select";
 import { MiniMaxTtsVoiceSelect } from "@/components/minimax-tts-voice-select";
-import { ModelPicker } from "@/components/model-picker";
-import { fetchImageModels } from "@/services/api/image";
-import { fetchUserConfig, measureUserStorageProvider, syncUserModelConfig, syncUserStorageProvider } from "@/services/api/user-config";
-import { clearStorageConfigCache as clearFileStorageCache } from "@/services/file-storage";
-import { clearStorageConfigCache as clearImageStorageCache, defaultUserStorageProvider, defaultUserWebDAVStorageProvider, loadStorageConfig, loadUserS3StorageProvider, loadUserWebDAVStorageProvider, saveUserStorageProvider, saveUserWebDAVStorageProvider, type UserStorageProvider } from "@/services/image-storage";
 import { audioFormatOptions, audioVoiceOptions, glmTtsFormatOptions, glmTtsVoiceOptions, isGlmTtsModel, normalizeAudioSpeedValue, normalizeGlmTtsFormat, normalizeGlmTtsSpeed, normalizeGlmTtsVoice } from "@/lib/audio-generation";
 import { grokTtsFormatOptions, grokTtsLanguageOptions, isGrok2APITtsConfig, normalizeGrokTtsFormat, normalizeGrokTtsLanguage, normalizeGrokTtsSpeed } from "@/lib/grok-tts";
 import { isGeminiConfig, isGeminiTtsModel } from "@/lib/gemini";
@@ -20,41 +13,61 @@ import { geminiTtsVoiceOptions, normalizeGeminiTtsVoice } from "@/lib/gemini-tts
 import { isMiniMaxTtsConfig, miniMaxTtsFormatOptions, normalizeMiniMaxTtsFormat, normalizeMiniMaxTtsSpeed, normalizeMiniMaxTtsVoice } from "@/lib/minimax-tts";
 import { miniMaxTtsVoiceOptions } from "@/lib/minimax-tts-voices";
 import { isMimoPresetTtsModel, isMimoTtsModel, isMimoVoiceCloneModel, isMimoVoiceDesignModel, mimoTtsFormatOptions, mimoTtsVoiceOptions } from "@/lib/mimo-tts";
-import { isWorkflowProtocol, modelChannelApiKeyUrls, modelChannelDefaultBaseUrls, modelChannelProtocolOptions } from "@/lib/model-channel";
-import { startTokenDanceOAuth } from "@/lib/tokendance-oauth";
-import type { WorkflowChannelData, WorkflowEntry } from "@/lib/workflow-channel";
-import { listWorkflowChannels, readWorkflowChannel, replaceWorkflowChannels, saveWorkflowChannel } from "@/services/workflow-channel-storage";
-import { channelProtocolForConfig, filterChannelModelsByCapability, normalizeLocalChannels, useConfigStore, useEffectiveConfig, type AiConfig, type LocalModelChannel, type ModelCapabilities, type ModelCapability } from "@/stores/use-config-store";
+import { enableSub2APIKeys, fetchSub2APIKeys, formatSub2APIChannelId, refreshSub2APIKeyModels, saveSub2APIDefaults, sub2APIKeyDisplayLabel, type Sub2APIDefaultItem, type Sub2APIDefaults, type Sub2APIKeyView, type Sub2APIKeysPayload } from "@/services/api/sub2api";
+import { fetchUserConfig, measureUserStorageProvider, syncUserModelConfig, syncUserStorageProvider } from "@/services/api/user-config";
+import { clearStorageConfigCache as clearFileStorageCache } from "@/services/file-storage";
+import { clearStorageConfigCache as clearImageStorageCache, defaultUserStorageProvider, defaultUserWebDAVStorageProvider, loadStorageConfig, loadUserS3StorageProvider, loadUserWebDAVStorageProvider, saveUserStorageProvider, saveUserWebDAVStorageProvider, type UserStorageProvider } from "@/services/image-storage";
+import { channelProtocolForConfig, filterModelsByCapability, useConfigStore, type AiConfig, type ModelCapability } from "@/stores/use-config-store";
 import { useUserStore } from "@/stores/use-user-store";
-import { useChannelTranslationStore } from "@/stores/use-channel-translation-store";
 
-type ModelGroup = {
-    capability: ModelCapability;
-    modelKey: "imageModel" | "videoModel" | "textModel" | "audioModel";
-    workflowKey?: "imageWorkflowRef" | "videoWorkflowRef" | "audioWorkflowRef";
-    channelKey: "imageChannelId" | "videoChannelId" | "textChannelId" | "audioChannelId";
-    modelsKey: "imageModels" | "videoModels" | "textModels" | "audioModels";
-    defaultLabel: string;
-    optionsLabel: string;
-};
+type CapabilityFieldKey = keyof Sub2APIDefaults;
 
-const modelGroups: ModelGroup[] = [
-    { capability: "image", modelKey: "imageModel", workflowKey: "imageWorkflowRef", channelKey: "imageChannelId", modelsKey: "imageModels", defaultLabel: "默认生图模型", optionsLabel: "生图模型可选项" },
-    { capability: "video", modelKey: "videoModel", workflowKey: "videoWorkflowRef", channelKey: "videoChannelId", modelsKey: "videoModels", defaultLabel: "默认视频模型", optionsLabel: "视频模型可选项" },
-    { capability: "text", modelKey: "textModel", channelKey: "textChannelId", modelsKey: "textModels", defaultLabel: "默认文本模型", optionsLabel: "文本模型可选项" },
-    { capability: "audio", modelKey: "audioModel", workflowKey: "audioWorkflowRef", channelKey: "audioChannelId", modelsKey: "audioModels", defaultLabel: "默认音频模型", optionsLabel: "音频模型可选项" },
+const capabilityRows: Array<{ key: CapabilityFieldKey; capability: ModelCapability; label: string; description: string }> = [
+    { key: "image", capability: "image", label: "默认生图", description: "画布生图与生图工作台默认使用" },
+    { key: "video", capability: "video", label: "默认视频", description: "画布视频节点与视频创作台默认使用" },
+    { key: "text", capability: "text", label: "默认文本", description: "提示词规划默认使用" },
+    { key: "audio", capability: "audio", label: "默认音频", description: "仅展示包含可用音频模型的 Key" },
 ];
 
-const WorkflowChannelPane = dynamic(() => import("@/components/workflow/workflow-channel-pane").then((module) => module.WorkflowChannelPane), { ssr: false });
+const emptyDefaults: Sub2APIDefaults = {
+    image: { keyId: 0, model: "" },
+    video: { keyId: 0, model: "" },
+    text: { keyId: 0, model: "" },
+    audio: { keyId: 0, model: "" },
+};
+
+function upstreamStatusLabel(status: string) {
+    switch (status) {
+        case "active":
+            return { text: "可用", color: "success" as const };
+        case "expired":
+            return { text: "已过期", color: "warning" as const };
+        case "quota_exhausted":
+            return { text: "额度耗尽", color: "warning" as const };
+        case "group_disabled":
+            return { text: "分组停用", color: "default" as const };
+        default:
+            return { text: "已禁用", color: "error" as const };
+    }
+}
+
+function modelsForKeyCapability(key: Sub2APIKeyView, capability: ModelCapability) {
+    if (!key.enabled || !key.available) return [];
+    if (capability === "audio") return key.audioModels || [];
+    return filterModelsByCapability(key.models || [], capability, key.protocol || "openai");
+}
 
 export function AppConfigModal() {
     const { message } = App.useApp();
-    const [loadingModels, setLoadingModels] = useState(false);
+    const [loadingKeys, setLoadingKeys] = useState(false);
+    const [confirmingKeys, setConfirmingKeys] = useState(false);
+    const [refreshingModels, setRefreshingModels] = useState(false);
     const [savingConfig, setSavingConfig] = useState(false);
-    const [modelSelectChannelId, setModelSelectChannelId] = useState("");
-    const [parameterTranslation, setParameterTranslation] = useState<string>();
-    const [workflowEntries, setWorkflowEntries] = useState<WorkflowEntry[]>([]);
-    const accountConfigRef = useRef<{ ready: boolean; workflowChannels?: WorkflowChannelData[] }>({ ready: false });
+    const [keys, setKeys] = useState<Sub2APIKeyView[]>([]);
+    const [listSyncError, setListSyncError] = useState("");
+    const [checkedKeyIds, setCheckedKeyIds] = useState<number[]>([]);
+    const [draftDefaults, setDraftDefaults] = useState<Sub2APIDefaults>(emptyDefaults);
+
     const [remoteStorageSyncEnabled, setRemoteStorageSyncEnabled] = useState(false);
     const [remoteWebDAVStorageSyncEnabled, setRemoteWebDAVStorageSyncEnabled] = useState(false);
     const [allowUserStorageProvider, setAllowUserStorageProvider] = useState(false);
@@ -63,91 +76,76 @@ export function AppConfigModal() {
     const [measuringStorageType, setMeasuringStorageType] = useState<"s3" | "webdav" | null>(null);
     const [storageUsageText, setStorageUsageText] = useState("");
     const [webDAVStorageUsageText, setWebDAVStorageUsageText] = useState("");
+
     const config = useConfigStore((state) => state.config);
+    const sub2apiState = useConfigStore((state) => state.sub2apiState);
     const updateConfig = useConfigStore((state) => state.updateConfig);
+    const applySub2APIPayload = useConfigStore((state) => state.applySub2APIPayload);
     const isConfigOpen = useConfigStore((state) => state.isConfigOpen);
     const shouldPromptContinue = useConfigStore((state) => state.shouldPromptContinue);
     const setConfigDialogOpen = useConfigStore((state) => state.setConfigDialogOpen);
     const clearPromptContinue = useConfigStore((state) => state.clearPromptContinue);
-    const publicSettings = useConfigStore((state) => state.publicSettings);
     const token = useUserStore((state) => state.token);
     const user = useUserStore((state) => state.user);
-    const effectiveConfig = useEffectiveConfig();
-    const modelChannel = publicSettings?.modelChannel;
-    const isLoggedIn = Boolean(token && user);
-    const canUseRemoteChannel = isLoggedIn && (user?.role === "admin" || modelChannel?.allowUserRemoteChannel === true);
-    const allowCustomChannel = isLoggedIn && modelChannel?.allowCustomChannel === true;
-    const effectiveMode = canUseRemoteChannel ? (allowCustomChannel ? config.channelMode : "remote") : "local";
-    const localModelConfig: AiConfig = effectiveMode === "local" && config.channelMode !== "local" ? { ...config, channelMode: "local" } : config;
-    const modelConfig = effectiveMode === "remote" ? effectiveConfig : localModelConfig;
-    const canUseUserStorageProvider = allowUserStorageProvider;
-    const glmTts = isGlmTtsModel(config.audioModel);
-    const audioConfig = { ...modelConfig, model: config.audioModel, audioModel: config.audioModel, activeChannelId: modelConfig.audioChannelId || modelConfig.activeChannelId };
-    const grokTts = isGrok2APITtsConfig(audioConfig, config.audioModel);
-    const geminiTts = isGeminiTtsModel(config.audioModel) && isGeminiConfig(audioConfig, config.audioModel);
-    const miniMaxTts = isMiniMaxTtsConfig(audioConfig, config.audioModel);
-    const officialMiniMaxTts = miniMaxTts && channelProtocolForConfig(audioConfig) === "minimax";
-    const modelSelectChannel = normalizeLocalChannels(config).find((channel) => channel.id === modelSelectChannelId);
+
+    const hydrateFromPayload = useCallback(
+        (payload: Sub2APIKeysPayload) => {
+            applySub2APIPayload(payload);
+            setKeys(payload.keys || []);
+            setListSyncError(payload.listSyncError || "");
+            setCheckedKeyIds((payload.keys || []).filter((k) => k.enabled && k.available).map((k) => k.id));
+            setDraftDefaults(payload.defaults || emptyDefaults);
+        },
+        [applySub2APIPayload],
+    );
+
+    const reloadSub2APIKeys = useCallback(async () => {
+        if (!token) return;
+        setLoadingKeys(true);
+        try {
+            const payload = await fetchSub2APIKeys(token);
+            hydrateFromPayload(payload);
+            if (payload.listSyncError) {
+                message.warning(payload.listSyncError);
+            }
+        } catch (error) {
+            const errMsg = error instanceof Error ? error.message : "读取 Sub2API Key 清单失败";
+            setListSyncError(errMsg);
+            if (sub2apiState) {
+                setKeys(sub2apiState.keys || []);
+                setCheckedKeyIds((sub2apiState.keys || []).filter((k) => k.enabled && k.available).map((k) => k.id));
+                setDraftDefaults(sub2apiState.defaults || emptyDefaults);
+            }
+        } finally {
+            setLoadingKeys(false);
+        }
+    }, [hydrateFromPayload, message, sub2apiState, token]);
 
     useEffect(() => {
-        setParameterTranslation(undefined);
-        if (!modelSelectChannelId) return;
-        let canceled = false;
-        void useChannelTranslationStore.getState().load(user?.id || "guest")
-            .then((records) => { if (!canceled) setParameterTranslation(records[modelSelectChannelId] || ""); })
-            .catch((error) => { if (!canceled) message.error(error instanceof Error ? error.message : "读取传参配置失败"); });
-        return () => { canceled = true; };
-    }, [modelSelectChannelId, user?.id, message]);
-
-    useEffect(() => {
-        setWorkflowEntries([]);
-        if (!modelSelectChannel || !isWorkflowProtocol(modelSelectChannel.protocol)) return;
-        const protocol = modelSelectChannel.protocol;
-        let canceled = false;
-		void readWorkflowChannel(user?.id || "guest", protocol, modelSelectChannel.id)
-            .then((items) => { if (!canceled) setWorkflowEntries(items); })
-            .catch((error) => { if (!canceled) message.error(error instanceof Error ? error.message : "读取工作流配置失败"); });
-        return () => { canceled = true; };
-    }, [modelSelectChannelId, modelSelectChannel?.protocol, user?.id]);
+        if (!isConfigOpen || !token || !user?.id) return;
+        if (sub2apiState) {
+            setKeys(sub2apiState.keys || []);
+            setCheckedKeyIds((sub2apiState.keys || []).filter((k) => k.enabled && k.available).map((k) => k.id));
+            setDraftDefaults(sub2apiState.defaults || emptyDefaults);
+        }
+        void reloadSub2APIKeys();
+    }, [isConfigOpen, token, user?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
     useEffect(() => {
         setUserStorage(loadUserS3StorageProvider() || defaultUserStorageProvider());
         setUserWebDAVStorage(loadUserWebDAVStorageProvider() || defaultUserWebDAVStorageProvider());
-        accountConfigRef.current = { ready: false };
         if (!isConfigOpen || !token || !user?.id) return;
         const accountToken = token;
         const accountId = user.id;
-        const translationRevision = useChannelTranslationStore.getState().revisions[accountId] || 0;
         let canceled = false;
         void fetchUserConfig(accountToken)
-            .then(async (payload) => {
+            .then((payload) => {
                 if (canceled || useUserStore.getState().token !== accountToken || useUserStore.getState().user?.id !== accountId) return;
                 const remoteConfig = payload.modelConfig;
-                const remoteWorkflowChannels = remoteConfig?.workflowChannels;
                 const syncS3 = remoteConfig?.syncStorageConfig === true;
                 const syncWebDAV = remoteConfig?.syncWebDAVStorageConfig === true;
                 setRemoteStorageSyncEnabled(syncS3);
                 setRemoteWebDAVStorageSyncEnabled(syncWebDAV);
-                if (remoteConfig) {
-                    const { workflowChannels, channelTranslations, ...modelFields } = remoteConfig;
-                    delete modelFields.workflowSyncTouched;
-                    await useChannelTranslationStore.getState().replace(accountId, channelTranslations || [], translationRevision);
-                    if (canceled || useUserStore.getState().token !== accountToken || useUserStore.getState().user?.id !== accountId) return;
-                    if (workflowChannels !== undefined) {
-                        try {
-                            await replaceWorkflowChannels(accountId, workflowChannels);
-                            if (canceled || useUserStore.getState().token !== accountToken || useUserStore.getState().user?.id !== accountId) return;
-                            updateConfig("workflowSyncTouched", true);
-                        } catch {
-                            if (canceled || useUserStore.getState().token !== accountToken || useUserStore.getState().user?.id !== accountId) return;
-                            updateConfig("workflowSyncTouched", false);
-                        }
-                    }
-                    if (canceled || useUserStore.getState().token !== accountToken || useUserStore.getState().user?.id !== accountId) return;
-                    Object.entries(modelFields)
-                        .forEach(([key, value]) => updateConfig(key as keyof AiConfig, value as never));
-                }
-                accountConfigRef.current = { ready: true, workflowChannels: remoteWorkflowChannels };
                 updateConfig("syncStorageConfig", syncS3);
                 updateConfig("syncWebDAVStorageConfig", syncWebDAV);
                 if (syncS3 && payload.storageProvider?.s3) {
@@ -161,7 +159,7 @@ export function AppConfigModal() {
                     saveUserWebDAVStorageProvider(next);
                 }
             })
-            .catch(() => { });
+            .catch(() => {});
         return () => {
             canceled = true;
         };
@@ -182,219 +180,95 @@ export function AppConfigModal() {
         };
     }, [isConfigOpen]);
 
-    const finishConfig = async () => {
-        const localIncomplete = effectiveMode === "local" && normalizeLocalChannels(config).filter((channel) => !isWorkflowProtocol(channel.protocol)).some((channel) => !channel.baseUrl.trim() || !channel.apiKey.trim());
-        const modelIncomplete = !modelConfig.imageModel.trim() || !modelConfig.videoModel.trim() || !modelConfig.textModel.trim();
-		if (userStorage.enabled && userWebDAVStorage.enabled) {
-			message.error("S3/R2 与 WebDAV 不能同时启用");
-			return;
-		}
-		if (token && !accountConfigRef.current.ready) {
-			message.warning("账号配置仍在加载，请稍后再保存");
-			return;
-		}
-        if (!canUseRemoteChannel && config.channelMode !== "local") updateConfig("channelMode", "local");
-        else if (canUseRemoteChannel && !allowCustomChannel && config.channelMode !== "remote") updateConfig("channelMode", "remote");
-        if (canUseUserStorageProvider) {
-            saveUserStorageProvider(userStorage);
-            saveUserWebDAVStorageProvider(userWebDAVStorage);
-        }
-        setSavingConfig(true);
-		try {
-			if (token) {
-                const configToSave = effectiveMode === "local" && config.channelMode !== "local" ? { ...config, channelMode: "local" as const } : config;
-                const workflowChannels = normalizeLocalChannels(config).filter((channel) => isWorkflowProtocol(channel.protocol));
-                let workflowData = accountConfigRef.current.workflowChannels;
-                if (config.workflowSyncTouched) {
-                    const stored = user?.id ? await listWorkflowChannels(user.id) : [];
-                    const activeKeys = new Set(workflowChannels.map((channel) => `${channel.protocol}:${channel.id}`));
-                    workflowData = stored.filter((channel) => activeKeys.has(`${channel.protocol}:${channel.channelId}`));
-                }
-                const translations = user?.id && accountConfigRef.current.ready
-                    ? await useChannelTranslationStore.getState().list(user.id, normalizeLocalChannels(configToSave).map((channel) => channel.id)) : undefined;
-                await syncUserModelConfig(token, configToSave, workflowData, translations);
-            }
-            const providers = {
-                ...(config.syncStorageConfig || remoteStorageSyncEnabled ? { s3: config.syncStorageConfig ? userStorage : { ...userStorage, enabled: false, endpoint: "", bucket: "", accessKeyId: "", secretAccessKey: "" } } : {}),
-                ...(config.syncWebDAVStorageConfig || remoteWebDAVStorageSyncEnabled ? { webdav: config.syncWebDAVStorageConfig ? userWebDAVStorage : { ...userWebDAVStorage, enabled: false, endpoint: "", username: "", password: "" } } : {}),
-            };
-            if (token && canUseUserStorageProvider && Object.keys(providers).length) {
-                await syncUserStorageProvider(token, providers);
-                setRemoteStorageSyncEnabled(config.syncStorageConfig);
-                setRemoteWebDAVStorageSyncEnabled(config.syncWebDAVStorageConfig);
-            }
-            clearImageStorageCache();
-            clearFileStorageCache();
-            setConfigDialogOpen(false);
-            if ((config.syncStorageConfig || config.syncWebDAVStorageConfig) && !token) message.warning("请登录后再同步配置");
-            else if (localIncomplete || modelIncomplete) message.warning("部分模型或本地渠道密钥尚未配置完整，配置已保存");
-            else message.success(shouldPromptContinue ? "配置已保存，请继续刚才的请求" : "配置已保存");
-            clearPromptContinue();
-        } catch (error) {
-            message.error(error instanceof Error ? "同步配置失败：" + error.message : "同步配置失败");
-        } finally {
-            setSavingConfig(false);
-        }
-    };
+    const enabledKeys = useMemo(() => keys.filter((k) => k.enabled && k.available), [keys]);
+    const availableKeys = useMemo(() => keys.filter((k) => k.available), [keys]);
 
-    const refreshModels = async () => {
-        if (effectiveMode === "remote") return;
-        const allChannels = normalizeLocalChannels(config);
-        const channels = allChannels.filter((channel) => !isWorkflowProtocol(channel.protocol));
-        if (channels.some((channel) => !channel.baseUrl.trim() || !channel.apiKey.trim())) {
-            message.error("请先填写所有本地渠道的 Base URL 和 API Key");
-            return;
-        }
-        setLoadingModels(true);
+    const hasUnconfirmedKeyChanges = useMemo(() => {
+        const currentEnabled = new Set(enabledKeys.map((k) => k.id));
+        if (currentEnabled.size !== checkedKeyIds.length) return true;
+        return checkedKeyIds.some((id) => !currentEnabled.has(id));
+    }, [checkedKeyIds, enabledKeys]);
+
+    const handleConfirmEnabled = async () => {
+        if (!token) return;
+        setConfirmingKeys(true);
         try {
-            const results = await Promise.allSettled(channels.map(async (channel) => fetchImageModels(configForLocalChannel(config, channel))));
-            const updated = new Map(channels.map((channel, index) => [channel.id, results[index]] as const));
-            updateLocalChannels(allChannels.map((channel) => {
-                const result = updated.get(channel.id);
-                return result?.status === "fulfilled" ? { ...channel, models: result.value } : channel;
-            }));
-            const failedCount = results.filter((result) => result.status === "rejected").length;
-            if (failedCount) message.warning(`${failedCount} 个渠道拉取失败，已保留原有模型，可在“选择”中手动增加模型`);
-            else message.success("模型列表已更新");
+            const payload = await enableSub2APIKeys(token, checkedKeyIds);
+            hydrateFromPayload(payload);
+            const failedCount = (payload.keys || []).filter((k) => k.enabled && Boolean(k.syncError)).length;
+            if (failedCount > 0) {
+                message.warning(`已更新启用集合，其中 ${failedCount} 把 Key 拉取模型失败`);
+            } else {
+                message.success(checkedKeyIds.length ? "已确认启用并同步模型列表" : "已清空启用的 API Key");
+            }
+        } catch (error) {
+            message.error(error instanceof Error ? error.message : "确认启用 API Key 失败");
         } finally {
-            setLoadingModels(false);
+            setConfirmingKeys(false);
         }
     };
 
-	const updateLocalChannels = (channels: LocalModelChannel[]) => {
-		const normalized = channels.length ? channels : normalizeLocalChannels({ baseUrl: config.baseUrl, apiKey: config.apiKey, models: config.models });
-		const modelChannels = normalized.filter((channel) => !isWorkflowProtocol(channel.protocol));
-        const models = uniqueModels(modelChannels.flatMap((channel) => channel.models));
-        const nextImageModels = filterChannelModelsByCapability(modelChannels, "image");
-        const nextVideoModels = filterChannelModelsByCapability(modelChannels, "video");
-        const nextTextModels = filterChannelModelsByCapability(modelChannels, "text");
-        const nextAudioModels = filterChannelModelsByCapability(modelChannels, "audio");
-        const imageModel = nextImageModels.includes(config.imageModel) ? config.imageModel : nextImageModels[0] || "";
-        const videoModel = nextVideoModels.includes(config.videoModel) ? config.videoModel : nextVideoModels[0] || "";
-        const textModel = nextTextModels.includes(config.textModel) ? config.textModel : nextTextModels[0] || "";
-        const audioModel = nextAudioModels.includes(config.audioModel) ? config.audioModel : nextAudioModels[0] || "";
-        updateConfig("localChannels", normalized);
-        updateConfig("models", models);
-        updateConfig("imageModels", nextImageModels);
-        updateConfig("videoModels", nextVideoModels);
-        updateConfig("textModels", nextTextModels);
-        updateConfig("audioModels", nextAudioModels);
-        updateConfig("imageModel", imageModel);
-        updateConfig("videoModel", videoModel);
-        updateConfig("textModel", textModel);
-        updateConfig("audioModel", audioModel);
-        updateConfig("imageChannelId", channelIdForLocalModel(modelChannels, imageModel, config.imageChannelId, "image"));
-        updateConfig("videoChannelId", channelIdForLocalModel(modelChannels, videoModel, config.videoChannelId, "video"));
-        updateConfig("textChannelId", channelIdForLocalModel(modelChannels, textModel, config.textChannelId, "text"));
-        updateConfig("audioChannelId", channelIdForLocalModel(modelChannels, audioModel, config.audioChannelId, "audio"));
-        updateConfig("baseUrl", modelChannels[0]?.baseUrl || config.baseUrl);
-        updateConfig("apiKey", modelChannels[0]?.apiKey || config.apiKey);
-    };
-
-    const patchLocalChannel = (id: string, patch: Partial<LocalModelChannel>) => {
-        updateLocalChannels(normalizeLocalChannels(config).map((channel) => (channel.id === id ? { ...channel, ...patch } : channel)));
-    };
-
-    const addLocalChannel = () => {
-        updateLocalChannels([...normalizeLocalChannels(config), { id: "local-" + Date.now(), protocol: "openai", name: "新渠道", baseUrl: modelChannelDefaultBaseUrls.openai, apiKey: "", models: [] }]);
-    };
-
-    const removeLocalChannel = (id: string) => {
-        updateLocalChannels(normalizeLocalChannels(config).filter((channel) => channel.id !== id));
-        void useChannelTranslationStore.getState().save(user?.id || "guest", id, "").catch((error) => message.error(error instanceof Error ? error.message : "删除传参配置失败"));
-    };
-
-    const loginTokenDance = (channelId: string) => {
-        void startTokenDanceOAuth({ target: "local", channelId })
-            .catch((error) => message.error(error instanceof Error ? error.message : "TokenDance 登录失败"));
-    };
-
-    const openLocalModelSelector = (channel: LocalModelChannel) => setModelSelectChannelId(channel.id);
-
-    const closeLocalModelSelector = () => setModelSelectChannelId("");
-
-    const confirmLocalModelSelector = async (models: string[], modelCapabilities: ModelCapabilities, source: string) => {
-        if (!modelSelectChannelId) return;
-        const accountId = user?.id || "guest";
-        if (parameterTranslation !== undefined && source !== parameterTranslation) {
-            if (token && !accountConfigRef.current.ready) throw new Error("账号配置尚未加载成功，请重新打开设置后保存传参配置");
-            const latest = (await useChannelTranslationStore.getState().load(accountId))[modelSelectChannelId] || "";
-            if (latest !== parameterTranslation) throw new Error("渠道传参配置已更新，请重新打开模型设置后保存");
-            await useChannelTranslationStore.getState().save(accountId, modelSelectChannelId, source);
-            if ((useUserStore.getState().user?.id || "guest") !== accountId) throw new Error("登录状态已变化");
+    const handleRefreshModels = async () => {
+        if (!token) return;
+        setRefreshingModels(true);
+        try {
+            const payload = await refreshSub2APIKeyModels(token);
+            hydrateFromPayload(payload);
+            const failedCount = (payload.keys || []).filter((k) => k.enabled && Boolean(k.syncError)).length;
+            if (failedCount > 0) {
+                message.warning(`${failedCount} 把 Key 拉取模型失败，已保留历史成功模型并单独标记`);
+            } else {
+                message.success("已刷新全部启用 Key 的模型列表");
+            }
+        } catch (error) {
+            message.error(error instanceof Error ? error.message : "拉取模型失败");
+        } finally {
+            setRefreshingModels(false);
         }
-        patchLocalChannel(modelSelectChannelId, { models, modelCapabilities });
-        closeLocalModelSelector();
     };
 
-    const changePersonalWorkflows = (items: WorkflowEntry[]) => {
-        if (!modelSelectChannel || !isWorkflowProtocol(modelSelectChannel.protocol)) return;
-        const protocol = modelSelectChannel.protocol;
-        setWorkflowEntries(items);
-        patchLocalChannel(modelSelectChannel.id, { workflowSummaries: items.map(({ provider, kind, workflowId, title, capability, enabled }) => ({ provider, kind, workflowId, title, capability, enabled })) });
-		void saveWorkflowChannel(user?.id || "guest", protocol, modelSelectChannel.id, items).catch((error) => {
-			message.error(error instanceof Error ? error.message : "保存工作流配置失败");
-        });
+    const changeCapabilityKey = (field: CapabilityFieldKey, nextKeyId?: number) => {
+        const normalizedId = nextKeyId && nextKeyId > 0 ? nextKeyId : 0;
+        setDraftDefaults((prev) => ({
+            ...prev,
+            [field]: {
+                keyId: normalizedId,
+                model: "",
+                reselectRequired: false,
+                invalidReason: "",
+            },
+        }));
     };
 
-    const syncPersonalWorkflows = async () => {
-        if (!token || !user || !modelSelectChannel || !isWorkflowProtocol(modelSelectChannel.protocol)) {
-            throw new Error("请先登录并选择工作流渠道");
-        }
-        const accountToken = token;
-        const accountId = user.id;
-        const channelId = modelSelectChannel.id;
-        const protocol = modelSelectChannel.protocol;
-        const entries = workflowEntries;
-        if (useUserStore.getState().token !== accountToken || useUserStore.getState().user?.id !== accountId) {
-            throw new Error("登录状态已变化");
-		}
-		const current = useConfigStore.getState().config;
-		if (!current.workflowSyncTouched) throw new Error("账号配置仍在加载");
-		await saveWorkflowChannel(accountId, protocol, channelId, entries);
-        if (useUserStore.getState().token !== accountToken || useUserStore.getState().user?.id !== accountId) {
-            throw new Error("登录状态已变化");
-        }
-        const channels = normalizeLocalChannels(current).filter((item) => isWorkflowProtocol(item.protocol));
-        const keys = new Set(channels.map((item) => `${item.protocol}:${item.id}`));
-        if (!keys.has(`${protocol}:${channelId}`)) throw new Error("工作流渠道已变化");
-        const saved = (await listWorkflowChannels(accountId)).filter((item) => keys.has(`${item.protocol}:${item.channelId}`));
-        if (useUserStore.getState().token !== accountToken || useUserStore.getState().user?.id !== accountId) {
-            throw new Error("登录状态已变化");
-        }
-        const translations = await useChannelTranslationStore.getState().list(accountId, normalizeLocalChannels(current).map((channel) => channel.id));
-        await syncUserModelConfig(accountToken, current, saved, translations);
-        if (useUserStore.getState().token !== accountToken || useUserStore.getState().user?.id !== accountId) {
-            throw new Error("登录状态已变化");
-        }
-        return channelId;
+    const changeCapabilityModel = (field: CapabilityFieldKey, nextModel?: string) => {
+        setDraftDefaults((prev) => ({
+            ...prev,
+            [field]: {
+                ...prev[field],
+                model: (nextModel || "").trim(),
+                reselectRequired: false,
+                invalidReason: "",
+            },
+        }));
     };
 
-    const finishWorkflowChannel = () => {
-        if (!token || !user) {
-            closeLocalModelSelector();
-            return;
-        }
-        void syncPersonalWorkflows()
-            .then(closeLocalModelSelector)
-            .catch((error) => message.error(error instanceof Error ? error.message : "同步工作流配置失败"));
+    const selectedAudioModel = draftDefaults.audio.model || config.audioModel;
+    const selectedAudioChannelId = formatSub2APIChannelId(draftDefaults.audio.keyId) || config.audioChannelId;
+    const audioConfig: AiConfig = {
+        ...config,
+        model: selectedAudioModel,
+        audioModel: selectedAudioModel,
+        audioChannelId: selectedAudioChannelId,
+        activeChannelId: selectedAudioChannelId,
     };
-
-    const fetchLocalModelList = async () => {
-        if (!modelSelectChannel) return;
-        if (!modelSelectChannel.baseUrl.trim() || !modelSelectChannel.apiKey.trim()) {
-            message.error("请先填写该渠道的 Base URL 和 API Key");
-            return;
-        }
-        return uniqueModels(await fetchImageModels(configForLocalChannel(config, modelSelectChannel)));
-    };
-
+    const glmTts = isGlmTtsModel(selectedAudioModel);
+    const grokTts = isGrok2APITtsConfig(audioConfig, selectedAudioModel);
+    const geminiTts = isGeminiTtsModel(selectedAudioModel) && isGeminiConfig(audioConfig, selectedAudioModel);
+    const miniMaxTts = isMiniMaxTtsConfig(audioConfig, selectedAudioModel);
+    const officialMiniMaxTts = miniMaxTts && channelProtocolForConfig(audioConfig) === "minimax";
 
     const measureStorage = async (provider: UserStorageProvider) => {
-        if (!token) {
-            message.warning("请先登录后再统计容量");
-            return;
-        }
+        if (!token) return;
         setMeasuringStorageType(provider.type);
         try {
             const result = await measureUserStorageProvider(token, provider);
@@ -422,116 +296,244 @@ export function AppConfigModal() {
         }
     };
 
+    const finishConfig = async () => {
+        if (!token) return;
+        if (hasUnconfirmedKeyChanges) {
+            message.warning("API Key 勾选变更尚未确认，请先点击「确认启用」");
+            return;
+        }
+        for (const row of capabilityRows) {
+            const item: Sub2APIDefaultItem = draftDefaults[row.key];
+            if (item.keyId > 0 && !item.model.trim()) {
+                message.warning(`请为「${row.label}」选择模型，或清空所选 API Key`);
+                return;
+            }
+        }
+        if (userStorage.enabled && userWebDAVStorage.enabled) {
+            message.error("S3/R2 与 WebDAV 不能同时启用");
+            return;
+        }
+        if (allowUserStorageProvider) {
+            saveUserStorageProvider(userStorage);
+            saveUserWebDAVStorageProvider(userWebDAVStorage);
+        }
+        setSavingConfig(true);
+        try {
+            const savedDefaultsPayload = await saveSub2APIDefaults(token, draftDefaults);
+            hydrateFromPayload(savedDefaultsPayload);
+
+            const latestConfig = useConfigStore.getState().config;
+            await syncUserModelConfig(token, { ...latestConfig, localChannels: [], apiKey: "", baseUrl: "" });
+
+            const providers = {
+                ...(latestConfig.syncStorageConfig || remoteStorageSyncEnabled ? { s3: latestConfig.syncStorageConfig ? userStorage : { ...userStorage, enabled: false, endpoint: "", bucket: "", accessKeyId: "", secretAccessKey: "" } } : {}),
+                ...(latestConfig.syncWebDAVStorageConfig || remoteWebDAVStorageSyncEnabled ? { webdav: latestConfig.syncWebDAVStorageConfig ? userWebDAVStorage : { ...userWebDAVStorage, enabled: false, endpoint: "", username: "", password: "" } } : {}),
+            };
+            if (allowUserStorageProvider && Object.keys(providers).length) {
+                await syncUserStorageProvider(token, providers);
+                setRemoteStorageSyncEnabled(latestConfig.syncStorageConfig);
+                setRemoteWebDAVStorageSyncEnabled(latestConfig.syncWebDAVStorageConfig);
+            }
+
+            clearImageStorageCache();
+            clearFileStorageCache();
+            setConfigDialogOpen(false);
+            const missingCore = !savedDefaultsPayload.defaults.image.model || !savedDefaultsPayload.defaults.video.model || !savedDefaultsPayload.defaults.text.model;
+            if (missingCore) {
+                message.warning("部分默认模型尚未设置，配置已保存");
+            } else {
+                message.success(shouldPromptContinue ? "配置已保存，请继续刚才的请求" : "配置已保存");
+            }
+            clearPromptContinue();
+        } catch (error) {
+            message.error(error instanceof Error ? error.message : "保存配置失败");
+        } finally {
+            setSavingConfig(false);
+        }
+    };
+
+    const busy = loadingKeys || confirmingKeys || refreshingModels || savingConfig;
+
     return (
-        <>
-            <Modal
+        <Modal
             title={
                 <div>
                     <div className="text-lg font-semibold">配置与用户偏好</div>
-                    <div className="mt-1 text-xs font-normal text-stone-500">模型、渠道和画布默认行为</div>
+                    <div className="mt-1 text-xs font-normal text-[var(--ant-color-text-secondary)]">管理同源 Sub2API API Key 启用集合、默认模型与画布创作偏好</div>
                 </div>
             }
             open={isConfigOpen}
-            width={960}
+            width={920}
             centered
             onCancel={() => setConfigDialogOpen(false)}
-            styles={{ body: { maxHeight: "72vh", overflowY: "auto", paddingRight: 18 } }}
+            styles={{ body: { maxHeight: "74vh", overflowY: "auto", paddingRight: 16 } }}
             footer={
-                <Button type="primary" loading={savingConfig} onClick={() => void finishConfig()}>
-                    完成
-                </Button>
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                    <Button onClick={() => setConfigDialogOpen(false)}>取消</Button>
+                    <Button type="primary" loading={savingConfig} onClick={() => void finishConfig()}>
+                        保存配置
+                    </Button>
+                </div>
             }
         >
-            <div className="pt-1">
-                <Form layout="vertical" requiredMark={false}>
-                    {allowCustomChannel && canUseRemoteChannel ? (
-                        <Form.Item label="渠道模式" className="mb-5">
-                            <Segmented
-                                block
-                                size="middle"
-                                value={effectiveMode}
-                                onChange={(value) => updateConfig("channelMode", value as AiConfig["channelMode"])}
-                                options={[
-                                    { label: "本地直连", value: "local" },
-                                    { label: "云端渠道", value: "remote" },
-                                ]}
-                            />
-                        </Form.Item>
-                    ) : null}
-                    {effectiveMode === "local" ? (
-                        <>
-                            <div className="mb-5 space-y-3 rounded-lg border border-stone-200 p-3 dark:border-stone-800">
-                                <div className="flex items-center justify-between gap-3">
-                                    <div>
-                                        <div className="text-sm font-medium">本地模型渠道</div>
-                                        <div className="mt-1 text-xs text-stone-500">可为生图、视频、文本、音频分别选择不同渠道的模型。</div>
-                                    </div>
-                                    <Button size="small" onClick={addLocalChannel}>
-                                        新增渠道
-                                    </Button>
-                                </div>
-                                {normalizeLocalChannels(config).map((channel, index) => (
-                                    <div key={channel.id} className="space-y-2 rounded-md bg-stone-50 p-2 dark:bg-stone-900">
-                                        <div className="grid gap-2 md:grid-cols-[130px_150px_minmax(0,1fr)_minmax(0,1fr)_auto]">
-                                            <Input value={channel.name} placeholder="渠道名称" onChange={(event) => patchLocalChannel(channel.id, { name: event.target.value })} />
-                                            <Select
-                                                value={channel.protocol}
-                                                options={modelChannelProtocolOptions}
-                                                onChange={(protocol: LocalModelChannel["protocol"]) => patchLocalChannel(channel.id, { protocol, baseUrl: modelChannelDefaultBaseUrls[protocol] })}
-                                            />
-                                            {isWorkflowProtocol(channel.protocol) ? <div className="flex h-8 items-center justify-center rounded-md border border-dashed border-[var(--ant-color-border)] px-3 text-xs text-[var(--ant-color-text-secondary)] md:col-span-2">连接信息和工作流在「选择」里配置</div> : <><Input value={channel.baseUrl} placeholder="Base URL" onChange={(event) => patchLocalChannel(channel.id, { baseUrl: event.target.value })} /><Input.Password value={channel.apiKey} placeholder="API Key" onChange={(event) => patchLocalChannel(channel.id, { apiKey: event.target.value })} /></>}
-                                            <div className="relative flex flex-wrap gap-2 md:flex-nowrap">
-                                                <Button size="small" onClick={() => openLocalModelSelector(channel)}>
-                                                    选择
-                                                </Button>
-                                                <Button size="small" danger disabled={index === 0 && normalizeLocalChannels(config).length === 1} onClick={() => removeLocalChannel(channel.id)}>
-                                                    删除
-                                                </Button>
-                                                {channel.protocol === "tokendance" || modelChannelApiKeyUrls[channel.protocol] ? (
-                                                    <div className="w-full md:absolute md:left-0 md:top-8">
-                                                        <Button
-                                                            block
-                                                            type="primary"
-                                                            size="small"
-                                                            href={channel.protocol === "tokendance" ? undefined : modelChannelApiKeyUrls[channel.protocol]}
-                                                            target={channel.protocol === "tokendance" ? undefined : "_blank"}
-                                                            onClick={channel.protocol === "tokendance" ? () => void loginTokenDance(channel.id) : undefined}
-                                                        >
-                                                            {channel.protocol === "tokendance" ? "登录" : "获取 API Key"}
-                                                        </Button>
-                                                    </div>
-                                                ) : null}
-                                            </div>
-                                        </div>
-                                        <div className="text-xs text-stone-500">{isWorkflowProtocol(channel.protocol) ? `已保存 ${channel.workflowSummaries?.length || 0} 条工作流` : `已保存 ${channel.models.length} 个模型`}</div>
-                                    </div>
-                                ))}
+            <div className="space-y-5 pt-1">
+                {/* 第一阶段：Sub2API API Key 勾选与模型同步 */}
+                <section className="space-y-3 rounded-xl border border-[var(--ant-color-border-secondary)] bg-[var(--ant-color-fill-quaternary)] p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                            <div className="text-sm font-semibold">1. 选择要启用的 Sub2API API Key</div>
+                            <div className="mt-0.5 text-xs text-[var(--ant-color-text-secondary)]">勾选并确认启用后，系统会逐把向固定网关拉取可用模型，浏览器不保存 Key 明文。</div>
+                        </div>
+                        <Button size="small" icon={<RefreshCw className="size-3.5" />} loading={loadingKeys} disabled={confirmingKeys || refreshingModels} onClick={() => void reloadSub2APIKeys()}>
+                            刷新清单
+                        </Button>
+                    </div>
+
+                    {listSyncError ? <Alert type="warning" showIcon message="Key 清单同步失败，已保留此前已核验的启用集合与默认模型" description={listSyncError} /> : null}
+
+                    {!loadingKeys && keys.length === 0 && !listSyncError ? (
+                        <div className="rounded-lg border border-dashed border-[var(--ant-color-border)] bg-[var(--ant-color-bg-container)] px-4 py-6 text-center">
+                            <div className="text-sm font-medium">请前往 Sub2API 创建 API Key</div>
+                            <div className="mt-1 text-xs text-[var(--ant-color-text-secondary)]">当前 Sub2API 账号下尚无 API Key，创建完成后返回此处点击刷新即可启用。</div>
+                            <div className="mt-4 flex flex-col justify-center gap-2 sm:flex-row">
+                                <Button type="primary" href="/keys" target="_blank" rel="noreferrer" icon={<ExternalLink className="size-3.5" />}>
+                                    前往 Sub2API 创建 Key
+                                </Button>
+                                <Button loading={loadingKeys} onClick={() => void reloadSub2APIKeys()}>
+                                    创建完成，刷新列表
+                                </Button>
                             </div>
-                            <div className="mb-5 flex items-center justify-between gap-3 rounded-lg border border-stone-200 px-3 py-2 dark:border-stone-800">
-                                <div className="min-w-0">
-                                    <div className="text-sm font-medium">模型列表</div>
-                                    <div className="mt-1 text-xs text-stone-500">当前已保存 {config.models.length} 个模型</div>
-                                </div>
-                                <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
-                                    <Button size="small" loading={loadingModels} onClick={() => void refreshModels()}>
-                                        拉取全部渠道
+                        </div>
+                    ) : keys.length > 0 ? (
+                        <>
+                            {availableKeys.length > 0 && enabledKeys.length === 0 ? (
+                                <Alert type="info" showIcon message="请先勾选下方要使用的 API Key，并点击「确认启用」自动拉取模型。" />
+                            ) : null}
+
+                            <div className="max-h-60 space-y-2 overflow-y-auto pr-1">
+                                {keys.map((item) => {
+                                    const checked = checkedKeyIds.includes(item.id);
+                                    const statusBadge = upstreamStatusLabel(item.upstreamStatus);
+                                    return (
+                                        <label
+                                            key={item.id}
+                                            className={`flex cursor-pointer flex-col gap-2 rounded-lg border bg-[var(--ant-color-bg-container)] px-3 py-2.5 transition sm:flex-row sm:items-center sm:justify-between ${checked ? "border-[var(--ant-color-primary)]" : "border-[var(--ant-color-border-secondary)]"} ${!item.available ? "cursor-not-allowed opacity-60" : ""}`}
+                                        >
+                                            <div className="flex min-w-0 items-start gap-2.5">
+                                                <Checkbox
+                                                    checked={checked}
+                                                    disabled={!item.available || confirmingKeys || refreshingModels}
+                                                    onChange={(event) => {
+                                                        const nextChecked = event.target.checked;
+                                                        setCheckedKeyIds((prev) => (nextChecked ? Array.from(new Set([...prev, item.id])) : prev.filter((id) => id !== item.id)));
+                                                    }}
+                                                />
+                                                <div className="min-w-0">
+                                                    <div className="flex flex-wrap items-center gap-1.5">
+                                                        <span className="truncate text-sm font-medium">{item.name}</span>
+                                                        {item.groupName ? <Tag className="!m-0">{item.groupName}</Tag> : null}
+                                                        {item.platform ? <Tag color="blue" className="!m-0">{item.platform}</Tag> : null}
+                                                        <Tag color={statusBadge.color} className="!m-0">{statusBadge.text}</Tag>
+                                                    </div>
+                                                    {item.enabled ? (
+                                                        <div className="mt-1 text-xs text-[var(--ant-color-text-secondary)]">
+                                                            {item.syncStale ? (
+                                                                <span className="text-[var(--ant-color-warning)]">刷新失败（保留上次 {item.models.length} 个模型，尚未刷新）：{item.syncError}</span>
+                                                            ) : item.syncError ? (
+                                                                <span className="text-[var(--ant-color-error)]">模型同步失败：{item.syncError}</span>
+                                                            ) : item.lastSyncedAt ? (
+                                                                <span>已同步 {item.models.length} 个模型</span>
+                                                            ) : (
+                                                                <span>等待拉取模型</span>
+                                                            )}
+                                                        </div>
+                                                    ) : null}
+                                                </div>
+                                            </div>
+                                            {item.enabled ? <Tag color="processing" className="!m-0 self-start sm:self-center">已启用</Tag> : null}
+                                        </label>
+                                    );
+                                })}
+                            </div>
+
+                            <div className="flex flex-col gap-2 pt-1 sm:flex-row sm:items-center sm:justify-between">
+                                <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                                    <Button type={hasUnconfirmedKeyChanges ? "primary" : "default"} loading={confirmingKeys} disabled={busy && !confirmingKeys} onClick={() => void handleConfirmEnabled()} className="w-full sm:w-auto">
+                                        确认启用
                                     </Button>
+                                    <Button loading={refreshingModels} disabled={enabledKeys.length === 0 || (busy && !refreshingModels)} onClick={() => void handleRefreshModels()} className="w-full sm:w-auto">
+                                        拉取模型
+                                    </Button>
+                                </div>
+                                <div className="text-xs text-[var(--ant-color-text-secondary)]">
+                                    已启用 {enabledKeys.length} / {keys.length} 把 Key
+                                    {hasUnconfirmedKeyChanges ? <span className="ml-2 text-[var(--ant-color-warning)]">（勾选已变更，请点击确认启用）</span> : null}
                                 </div>
                             </div>
                         </>
-                    ) : (
-                        <div className="mb-5 rounded-lg border border-stone-200 p-3 text-sm text-stone-500 dark:border-stone-800">
-                            <div className="font-medium text-stone-900 dark:text-stone-100">云端渠道</div>
-                            <div className="mt-1">由系统后台渠道转发请求，当前可用 {modelChannel?.availableModels.length || 0} 个模型。</div>
-                        </div>
-                    )}
-                    <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-                        {modelGroups.map((group) => (
-                            <Form.Item key={group.modelKey} label={group.defaultLabel} className="mb-4">
-                                <ModelPicker config={modelConfig} value={modelConfig[group.modelKey]} channelId={modelConfig[group.channelKey]} workflowRef={group.workflowKey ? modelConfig[group.workflowKey] : undefined} onWorkflowChange={group.workflowKey ? (ref) => updateConfig(group.workflowKey!, ref) : undefined} onChange={(model, channelId) => { updateConfig(group.modelKey, model); if (channelId) updateConfig(group.channelKey, channelId); }} capability={group.capability} fullWidth />
-                            </Form.Item>
-                        ))}
+                    ) : null}
+                </section>
+
+                {/* 第二阶段：四类能力默认 { keyId, model } 级联选择（宽屏双列对齐，窄屏单列堆叠） */}
+                <section className="space-y-3 rounded-xl border border-[var(--ant-color-border-secondary)] p-4">
+                    <div>
+                        <div className="text-sm font-semibold">2. 默认模型选择（先选 Key，再选模型）</div>
+                        <div className="mt-0.5 text-xs text-[var(--ant-color-text-secondary)]">每种能力独立绑定一把已启用 Key 及该 Key 下的可用模型；切换 Key 时自动清空旧模型。</div>
                     </div>
+
+                    <div className="space-y-3">
+                        {capabilityRows.map((row) => {
+                            const currentItem = draftDefaults[row.key] || { keyId: 0, model: "" };
+                            const keyCandidates = row.capability === "audio" ? enabledKeys.filter((k) => (k.audioModels || []).length > 0) : enabledKeys;
+                            const selectedKey = keyCandidates.find((k) => k.id === currentItem.keyId);
+                            const modelCandidates = selectedKey ? modelsForKeyCapability(selectedKey, row.capability) : [];
+                            return (
+                                <div key={row.key} className="rounded-lg border border-[var(--ant-color-border-secondary)] bg-[var(--ant-color-fill-quaternary)] p-3">
+                                    <div className="grid grid-cols-1 gap-2.5 md:grid-cols-[120px_minmax(0,1fr)_minmax(0,1fr)] md:items-center">
+                                        <div>
+                                            <div className="text-sm font-medium">{row.label}</div>
+                                            <div className="text-xs text-[var(--ant-color-text-secondary)]">{row.description}</div>
+                                        </div>
+                                        <Select
+                                            allowClear
+                                            showSearch
+                                            optionFilterProp="label"
+                                            value={selectedKey ? currentItem.keyId : undefined}
+                                            disabled={keyCandidates.length === 0}
+                                            placeholder={row.capability === "audio" && enabledKeys.length > 0 && keyCandidates.length === 0 ? "已启用 Key 均无可用音频模型" : enabledKeys.length === 0 ? "请先在上方确认启用 Key" : "选择 API Key"}
+                                            options={keyCandidates.map((k) => ({
+                                                value: k.id,
+                                                label: `${sub2APIKeyDisplayLabel(k)} (${modelsForKeyCapability(k, row.capability).length})`,
+                                            }))}
+                                            onChange={(value) => changeCapabilityKey(row.key, value)}
+                                        />
+                                        <Select
+                                            allowClear
+                                            showSearch
+                                            optionFilterProp="label"
+                                            value={currentItem.model || undefined}
+                                            disabled={!selectedKey || modelCandidates.length === 0}
+                                            placeholder={!selectedKey ? "请先选择左侧 API Key" : modelCandidates.length === 0 ? "该 Key 暂无此类可用模型" : "选择默认模型"}
+                                            options={modelCandidates.map((m) => ({
+                                                value: m,
+                                                label: m,
+                                            }))}
+                                            onChange={(value) => changeCapabilityModel(row.key, value)}
+                                        />
+                                    </div>
+                                    {currentItem.reselectRequired ? (
+                                        <div className="mt-2 text-xs text-[var(--ant-color-warning)]">
+                                            {currentItem.invalidReason || "原默认配置已失效，请重新选择有效的 API Key 与模型"}
+                                        </div>
+                                    ) : null}
+                                </div>
+                            );
+                        })}
+                    </div>
+                </section>
+
+                {/* 画布与音频偏好 */}
+                <Form layout="vertical" requiredMark={false}>
                     <div className="grid gap-4 md:grid-cols-4">
                         <Form.Item label="画布默认生图张数" extra="新建画布生图和配置节点默认使用，单个节点仍可单独覆盖。" className="mb-4">
                             <Input
@@ -547,17 +549,29 @@ export function AppConfigModal() {
                             <Form.Item label="默认 Gemini 音色" className="mb-4">
                                 <Select showSearch optionFilterProp="label" value={normalizeGeminiTtsVoice(config.geminiTtsVoice)} options={geminiTtsVoiceOptions} onChange={(value) => updateConfig("geminiTtsVoice", value)} />
                             </Form.Item>
-                        ) : isMimoPresetTtsModel(config.audioModel) ? (
+                        ) : isMimoPresetTtsModel(selectedAudioModel) ? (
                             <Form.Item label="默认 MiMo 音色" className="mb-4">
                                 <Select value={config.mimoTtsVoice} options={[...mimoTtsVoiceOptions]} onChange={(value) => updateConfig("mimoTtsVoice", value)} />
                             </Form.Item>
-                        ) : isMimoVoiceDesignModel(config.audioModel) ? (
+                        ) : isMimoVoiceDesignModel(selectedAudioModel) ? (
                             <Form.Item label="默认音色描述" className="mb-4">
                                 <Input value={config.mimoVoiceDesignPrompt} placeholder="例如：年轻女性，声音清亮自然，有亲和力。" onChange={(event) => updateConfig("mimoVoiceDesignPrompt", event.target.value)} />
                             </Form.Item>
-                        ) : isMimoTtsModel(config.audioModel) ? null : (
+                        ) : isMimoTtsModel(selectedAudioModel) ? null : (
                             <Form.Item label="默认音频声音" className="mb-4">
-                                {grokTts ? <GrokTtsVoiceSelect config={audioConfig} model={config.audioModel} value={config.grokTtsVoice} enabled={isConfigOpen} onChange={(value) => updateConfig("grokTtsVoice", value)} /> : officialMiniMaxTts ? <MiniMaxTtsVoiceSelect config={audioConfig} model={config.audioModel} value={normalizeMiniMaxTtsVoice(config.miniMaxTtsVoice)} enabled={isConfigOpen} onChange={(value) => updateConfig("miniMaxTtsVoice", value)} /> : <Select showSearch={miniMaxTts} optionFilterProp="label" value={glmTts ? normalizeGlmTtsVoice(config.glmTtsVoice) : miniMaxTts ? normalizeMiniMaxTtsVoice(config.miniMaxTtsVoice) : config.audioVoice} options={glmTts ? glmTtsVoiceOptions : miniMaxTts ? miniMaxTtsVoiceOptions : audioVoiceOptions} onChange={(value) => updateConfig(glmTts ? "glmTtsVoice" : miniMaxTts ? "miniMaxTtsVoice" : "audioVoice", value)} />}
+                                {grokTts ? (
+                                    <GrokTtsVoiceSelect config={audioConfig} model={selectedAudioModel} value={config.grokTtsVoice} enabled={isConfigOpen && Boolean(selectedAudioModel)} onChange={(value) => updateConfig("grokTtsVoice", value)} />
+                                ) : officialMiniMaxTts ? (
+                                    <MiniMaxTtsVoiceSelect config={audioConfig} model={selectedAudioModel} value={normalizeMiniMaxTtsVoice(config.miniMaxTtsVoice)} enabled={isConfigOpen && Boolean(selectedAudioModel)} onChange={(value) => updateConfig("miniMaxTtsVoice", value)} />
+                                ) : (
+                                    <Select
+                                        showSearch={miniMaxTts}
+                                        optionFilterProp="label"
+                                        value={glmTts ? normalizeGlmTtsVoice(config.glmTtsVoice) : miniMaxTts ? normalizeMiniMaxTtsVoice(config.miniMaxTtsVoice) : config.audioVoice}
+                                        options={glmTts ? glmTtsVoiceOptions : miniMaxTts ? miniMaxTtsVoiceOptions : audioVoiceOptions}
+                                        onChange={(value) => updateConfig(glmTts ? "glmTtsVoice" : miniMaxTts ? "miniMaxTtsVoice" : "audioVoice", value)}
+                                    />
+                                )}
                             </Form.Item>
                         )}
                         {grokTts ? (
@@ -567,10 +581,14 @@ export function AppConfigModal() {
                         ) : null}
                         {!geminiTts ? (
                             <Form.Item label="默认音频格式" className="mb-4">
-                                <Select value={isMimoTtsModel(config.audioModel) ? config.mimoTtsFormat : glmTts ? normalizeGlmTtsFormat(config.glmTtsFormat) : miniMaxTts ? normalizeMiniMaxTtsFormat(config.miniMaxTtsFormat) : grokTts ? normalizeGrokTtsFormat(config.grokTtsFormat) : config.audioFormat} options={isMimoTtsModel(config.audioModel) ? [...mimoTtsFormatOptions] : glmTts ? glmTtsFormatOptions : miniMaxTts ? miniMaxTtsFormatOptions : grokTts ? grokTtsFormatOptions : audioFormatOptions} onChange={(value) => isMimoTtsModel(config.audioModel) ? updateConfig("mimoTtsFormat", value) : updateConfig(glmTts ? "glmTtsFormat" : miniMaxTts ? "miniMaxTtsFormat" : grokTts ? "grokTtsFormat" : "audioFormat", value)} />
+                                <Select
+                                    value={isMimoTtsModel(selectedAudioModel) ? config.mimoTtsFormat : glmTts ? normalizeGlmTtsFormat(config.glmTtsFormat) : miniMaxTts ? normalizeMiniMaxTtsFormat(config.miniMaxTtsFormat) : grokTts ? normalizeGrokTtsFormat(config.grokTtsFormat) : config.audioFormat}
+                                    options={isMimoTtsModel(selectedAudioModel) ? [...mimoTtsFormatOptions] : glmTts ? glmTtsFormatOptions : miniMaxTts ? miniMaxTtsFormatOptions : grokTts ? grokTtsFormatOptions : audioFormatOptions}
+                                    onChange={(value) => (isMimoTtsModel(selectedAudioModel) ? updateConfig("mimoTtsFormat", value) : updateConfig(glmTts ? "glmTtsFormat" : miniMaxTts ? "miniMaxTtsFormat" : grokTts ? "grokTtsFormat" : "audioFormat", value))}
+                                />
                             </Form.Item>
                         ) : null}
-                        {!geminiTts && !isMimoTtsModel(config.audioModel) ? (
+                        {!geminiTts && !isMimoTtsModel(selectedAudioModel) ? (
                             <Form.Item label="默认音频语速" className="mb-4">
                                 <Input
                                     type="number"
@@ -579,37 +597,45 @@ export function AppConfigModal() {
                                     step={0.05}
                                     value={glmTts ? config.glmTtsSpeed : miniMaxTts ? config.miniMaxTtsSpeed : grokTts ? config.grokTtsSpeed : config.audioSpeed}
                                     onChange={(event) => updateConfig(glmTts ? "glmTtsSpeed" : miniMaxTts ? "miniMaxTtsSpeed" : grokTts ? "grokTtsSpeed" : "audioSpeed", event.target.value)}
-                                    onBlur={(event) => updateConfig(glmTts ? "glmTtsSpeed" : miniMaxTts ? "miniMaxTtsSpeed" : grokTts ? "grokTtsSpeed" : "audioSpeed", glmTts ? normalizeGlmTtsSpeed(event.target.value) : miniMaxTts ? normalizeMiniMaxTtsSpeed(event.target.value) : grokTts ? normalizeGrokTtsSpeed(event.target.value) : normalizeAudioSpeedValue(event.target.value))}
+                                    onBlur={(event) =>
+                                        updateConfig(
+                                            glmTts ? "glmTtsSpeed" : miniMaxTts ? "miniMaxTtsSpeed" : grokTts ? "grokTtsSpeed" : "audioSpeed",
+                                            glmTts ? normalizeGlmTtsSpeed(event.target.value) : miniMaxTts ? normalizeMiniMaxTtsSpeed(event.target.value) : grokTts ? normalizeGrokTtsSpeed(event.target.value) : normalizeAudioSpeedValue(event.target.value),
+                                        )
+                                    }
                                 />
                             </Form.Item>
                         ) : null}
                     </div>
+
                     <Form.Item label="已有内容的节点再次生成时" className="mb-4">
-                        <Radio.Group value={config.nodeRegenerateBehavior} onChange={(event) => updateConfig("nodeRegenerateBehavior", event.target.value)} style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", width: "100%", gap: 8 }}>
+                        <Radio.Group value={config.nodeRegenerateBehavior} onChange={(event) => updateConfig("nodeRegenerateBehavior", event.target.value)} className="!grid grid-cols-1 gap-2 sm:grid-cols-2">
                             <Radio value="overwrite">
                                 <span className="block text-sm font-medium">覆盖当前节点</span>
-                                <span className="mt-0.5 block text-xs opacity-60">直接替换该节点的内容和参数，想保留旧结果时，先复制或切换节点模式</span>
+                                <span className="mt-0.5 block text-xs opacity-60">直接替换该节点的内容和参数</span>
                             </Radio>
                             <Radio value="new-node">
                                 <span className="block text-sm font-medium">新建衍生节点</span>
-                                <span className="mt-0.5 block text-xs opacity-60">保留当前节点，新建一个节点承接生成结果，适合做变体或分支</span>
+                                <span className="mt-0.5 block text-xs opacity-60">保留当前节点，新建节点承接生成结果</span>
                             </Radio>
                         </Radio.Group>
                     </Form.Item>
-                    <div className="mb-4 grid gap-3 md:grid-cols-4">
-                        <FeatureSwitch title="流式传输" description="开启后请求中追加 stream，支持读取中间图片并避免长时间无数据。" checked={Boolean(config.streamImages)} onChange={(checked) => updateConfig("streamImages", checked ? "1" : "")} />
-                        <FeatureSwitch title="返回 Base64 图片" description="开启后 Image API 请求会追加 response_format: b64_json。" checked={Boolean(config.responseFormatB64Json)} onChange={(checked) => updateConfig("responseFormatB64Json", checked ? "1" : "")} />
-                        <FeatureSwitch title="Codex CLI 兼容模式" description="开启后减少不兼容参数，并追加防提示词改写前缀。" checked={Boolean(config.codexCli)} onChange={(checked) => updateConfig("codexCli", checked ? "1" : "")} />
+
+                    <div className="mb-4 grid gap-3 sm:grid-cols-2 md:grid-cols-4">
+                        <FeatureSwitch title="流式传输" description="开启后请求追加 stream，支持读取中间输出。" checked={Boolean(config.streamImages)} onChange={(checked) => updateConfig("streamImages", checked ? "1" : "")} />
+                        <FeatureSwitch title="返回 Base64 图片" description="开启后 Image API 请求追加 response_format: b64_json。" checked={Boolean(config.responseFormatB64Json)} onChange={(checked) => updateConfig("responseFormatB64Json", checked ? "1" : "")} />
+                        <FeatureSwitch title="Codex CLI 兼容模式" description="开启后减少不兼容参数并追加防提示词改写前缀。" checked={Boolean(config.codexCli)} onChange={(checked) => updateConfig("codexCli", checked ? "1" : "")} />
                         <FeatureSwitch title="视频音频生成" description="视频默认生成同步音频。" checked={config.videoGenerateAudio === "true"} onChange={(checked) => updateConfig("videoGenerateAudio", String(checked))} />
                     </div>
-                    {canUseUserStorageProvider ? (
+
+                    {allowUserStorageProvider ? (
                         <>
-                            <section className="mb-5 mt-4 rounded-xl border border-stone-200 bg-stone-50/70 p-3 dark:border-stone-800 dark:bg-stone-900/50">
-                                <div className="flex items-center justify-between gap-3">
+                            <section className="mb-4 rounded-xl border border-[var(--ant-color-border-secondary)] bg-[var(--ant-color-fill-quaternary)] p-3">
+                                <div className="flex flex-wrap items-center justify-between gap-3">
                                     <div>
                                         <div className="text-sm font-medium">用户 S3/R2 存储</div>
-                                        <div className="mt-1 text-xs text-stone-500">
-                                            开启后，新生成图片和媒体文件会优先保存到你的 S3 兼容对象存储。
+                                        <div className="mt-1 text-xs text-[var(--ant-color-text-secondary)]">
+                                            开启后，新生成图片和媒体文件优先保存到你的 S3 兼容对象存储。
                                             {storageUsageText ? <>当前容量：{storageUsageText}</> : null}
                                         </div>
                                     </div>
@@ -617,9 +643,9 @@ export function AppConfigModal() {
                                         <Button size="small" loading={measuringStorageType === "s3"} onClick={() => void measureStorage(userStorage)}>
                                             统计容量
                                         </Button>
-                                        <span className="text-xs text-stone-500">路径 / 子域名</span>
+                                        <span className="text-xs text-[var(--ant-color-text-secondary)]">路径 / 子域名</span>
                                         <Switch size="small" checked={userStorage.bucketInHost} onChange={(bucketInHost) => setUserStorage((value) => ({ ...value, bucketInHost }))} />
-                                        <span className="text-xs text-stone-500">自动同步</span>
+                                        <span className="text-xs text-[var(--ant-color-text-secondary)]">自动同步</span>
                                         <Switch size="small" checked={config.syncStorageConfig} onChange={(checked) => updateConfig("syncStorageConfig", checked)} />
                                         <Switch checked={userStorage.enabled} disabled={userWebDAVStorage.enabled} onChange={(enabled) => setUserStorage((value) => ({ ...value, enabled }))} />
                                     </div>
@@ -637,12 +663,12 @@ export function AppConfigModal() {
                                     </div>
                                 ) : null}
                             </section>
-                            <section className="mb-5 mt-4 rounded-xl border border-stone-200 bg-stone-50/70 p-3 dark:border-stone-800 dark:bg-stone-900/50">
-                                <div className="flex items-center justify-between gap-3">
+                            <section className="mb-4 rounded-xl border border-[var(--ant-color-border-secondary)] bg-[var(--ant-color-fill-quaternary)] p-3">
+                                <div className="flex flex-wrap items-center justify-between gap-3">
                                     <div>
                                         <div className="text-sm font-medium">WebDAV 存储</div>
-                                        <div className="mt-1 text-xs text-stone-500">
-                                            开启后，新生成图片和媒体文件会优先保存到你的 WebDAV。
+                                        <div className="mt-1 text-xs text-[var(--ant-color-text-secondary)]">
+                                            开启后，新生成图片和媒体文件优先保存到你的 WebDAV。
                                             {webDAVStorageUsageText ? <>当前容量：{webDAVStorageUsageText}</> : null}
                                         </div>
                                     </div>
@@ -650,7 +676,7 @@ export function AppConfigModal() {
                                         <Button size="small" loading={measuringStorageType === "webdav"} onClick={() => void measureStorage(userWebDAVStorage)}>
                                             统计容量
                                         </Button>
-                                        <span className="text-xs text-stone-500">自动同步</span>
+                                        <span className="text-xs text-[var(--ant-color-text-secondary)]">自动同步</span>
                                         <Switch size="small" checked={config.syncWebDAVStorageConfig} onChange={(checked) => updateConfig("syncWebDAVStorageConfig", checked)} />
                                         <Switch checked={userWebDAVStorage.enabled} disabled={userStorage.enabled} onChange={(enabled) => setUserWebDAVStorage((value) => ({ ...value, enabled }))} />
                                     </div>
@@ -667,80 +693,36 @@ export function AppConfigModal() {
                             </section>
                         </>
                     ) : null}
-                    {(!isMimoTtsModel(config.audioModel) || isMimoPresetTtsModel(config.audioModel) || isMimoVoiceCloneModel(config.audioModel)) && !glmTts && !grokTts && !miniMaxTts ? (
+
+                    {(!isMimoTtsModel(selectedAudioModel) || isMimoPresetTtsModel(selectedAudioModel) || isMimoVoiceCloneModel(selectedAudioModel)) && !glmTts && !grokTts && !miniMaxTts ? (
                         <Form.Item label="默认音频指令" className="mb-4">
                             <Input.TextArea rows={2} value={config.audioInstructions} placeholder="例如：自然、温暖、适合旁白。" onChange={(event) => updateConfig("audioInstructions", event.target.value)} />
                         </Form.Item>
                     ) : null}
-                    {effectiveMode === "local" ? (
-                        <Form.Item label="系统提示词" className="mb-0">
-                            <Input.TextArea rows={3} value={config.systemPrompt} placeholder="例如：你是一位擅长电影感写实摄影的视觉导演。" onChange={(event) => updateConfig("systemPrompt", event.target.value)} />
-                        </Form.Item>
-                    ) : null}
+
+                    <Form.Item label="系统提示词" className="mb-0">
+                        <Input.TextArea rows={3} value={config.systemPrompt} placeholder="例如：你是一位擅长电影感写实摄影的视觉导演。" onChange={(event) => updateConfig("systemPrompt", event.target.value)} />
+                    </Form.Item>
                 </Form>
             </div>
-            </Modal>
-            {modelSelectChannel && isWorkflowProtocol(modelSelectChannel.protocol) ? (
-                <Modal title={`${modelSelectChannel.name || "工作流渠道"} · ${modelSelectChannel.protocol === "runninghub" ? "RunningHub" : "ComfyUI"} 工作流`} open width="75vw" centered onCancel={finishWorkflowChannel} footer={<Button type="primary" onClick={finishWorkflowChannel}>完成</Button>} styles={{ body: { maxHeight: "76vh", overflowY: "auto" } }}>
-                    <WorkflowChannelPane key={`${user?.id || "guest"}:${modelSelectChannel.protocol}:${modelSelectChannel.id}`} channel={modelSelectChannel as WorkflowChannelSettings} workflows={workflowEntries} token={token || ""} onChannelChange={(patch) => patchLocalChannel(modelSelectChannel.id, patch)} onBridgeDeleted={(bridgeId) => {
-                        const current = useConfigStore.getState().config;
-                        updateLocalChannels(normalizeLocalChannels(current).map((channel) => channel.protocol === "comfyui" && channel.bridgeId === bridgeId ? { ...channel, bridgeId: "" } : channel));
-                    }} onWorkflowsChange={changePersonalWorkflows} onBeforeTest={syncPersonalWorkflows} />
-                </Modal>
-            ) : modelSelectChannel ? (
-                <ChannelModelSelectorModal
-                    key={`${user?.id || "guest"}:${modelSelectChannel.id}`}
-                    channel={modelSelectChannel}
-                    parameterTranslation={parameterTranslation}
-                    models={modelSelectChannel.models}
-                    onCancel={closeLocalModelSelector}
-                    onConfirm={confirmLocalModelSelector}
-                    onFetchModels={fetchLocalModelList}
-                />
-            ) : null}
-        </>
+        </Modal>
     );
 }
 
 function FeatureSwitch({ title, description, checked, onChange }: { title: string; description: string; checked: boolean; onChange: (checked: boolean) => void }) {
     return (
-        <div className="rounded-lg border border-stone-200 px-3 py-2 dark:border-stone-800">
+        <div className="rounded-lg border border-[var(--ant-color-border-secondary)] px-3 py-2">
             <div className="flex items-center justify-between gap-3">
                 <div className="text-sm font-medium">{title}</div>
                 <Switch checked={checked} onChange={onChange} />
             </div>
-            <div className="mt-1 text-xs leading-5 text-stone-500">{description}</div>
+            <div className="mt-1 text-xs leading-5 text-[var(--ant-color-text-secondary)]">{description}</div>
         </div>
     );
 }
 
-function configForLocalChannel(config: AiConfig, channel: LocalModelChannel): AiConfig {
-    return {
-        ...config,
-        channelMode: "local",
-        baseUrl: channel.baseUrl,
-        apiKey: channel.apiKey,
-        localChannels: [{ ...channel }],
-        imageChannelId: channel.id,
-        videoChannelId: channel.id,
-        textChannelId: channel.id,
-        audioChannelId: channel.id,
-        model: channel.models[0] || config.model,
-    };
-}
-
-function channelIdForLocalModel(channels: LocalModelChannel[], model: string, currentId: string, capability: ModelCapability) {
-    const matching = channels.filter((channel) => !model || filterChannelModelsByCapability([channel], capability).includes(model));
-    return matching.find((channel) => channel.id === currentId)?.id || matching[0]?.id || "";
-}
-
 function normalizeImageCount(value: string) {
     return String(Math.max(1, Math.min(15, Math.floor(Math.abs(Number(value)) || 3))));
-}
-
-
-function uniqueModels(models: string[]) {
-    return Array.from(new Set(models.map((model) => model.trim()).filter(Boolean)));
 }
 
 function formatBytes(bytes: number) {

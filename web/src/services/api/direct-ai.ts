@@ -8,15 +8,13 @@ import type { ReferenceAudio, ReferenceVideo } from "@/types/media";
 import { buildApiUrl, localChannelForActiveModel, type AiConfig, type DirectAIProvider } from "@/stores/use-config-store";
 import { directProtocolAdapters } from "./protocols/direct-registry";
 import { isPlainRecord, readPath, readString } from "./protocols/shared";
-import { tokenDanceRecoveryMessage, tokenDanceTaskID } from "./protocols/tokendance";
 import type { DirectProtocolAdapter, DirectVideoResponse } from "./protocols/types";
 
 type DirectRequestBody = Record<string, unknown> | FormData;
 type DirectReferenceKind = "image" | "video" | "audio";
 type DirectReference = { marker: string; file: File; kind: DirectReferenceKind };
 type DirectUploadSpec = { url: string; fileField: string; fileNameField?: string; extraFields?: Record<string, string>; responsePaths: string[] };
-type DirectRequestPlan = { provider: DirectAIProvider; url: string; contentType: string; body: unknown; uploads?: Partial<Record<DirectReferenceKind, DirectUploadSpec>> };
-type TokenDanceDirectRequestPlan = { protocol?: string; formData?: boolean };
+type DirectRequestPlan = { provider: DirectAIProvider; url: string; contentType: string; body: unknown; uploads?: Partial<Record<DirectReferenceKind, DirectUploadSpec>>; protocol?: string; formData?: boolean };
 type DirectImageResponse = { created?: number; data: Array<{ url?: string; b64_json?: string }> };
 type SerializedDirectBody = { body: unknown; references: DirectReference[] };
 
@@ -63,9 +61,8 @@ export async function requestDirectImages(config: AiConfig, provider: DirectAIPr
     const created = await requestDirectJSON(protocol, plan.url, apiKey, plan.contentType, requestBody, remainingTimeoutMs(startedAt, timeoutSeconds), signal);
     const directUrls = protocol.readCreatedImageURLs?.(created) || [];
     if (directUrls.length) return directImageResponse(directUrls);
-    const rawTaskId = protocol.readTaskId(created);
-    if (!rawTaskId) throw new Error(protocol.readError(created) || "图片接口没有返回结果或任务 ID");
-    const taskId = provider === "tokendance" ? tokenDanceTaskID(plan.protocol, rawTaskId) : rawTaskId;
+    const taskId = protocol.readTaskId(created);
+    if (!taskId) throw new Error(protocol.readError(created) || "图片接口没有返回结果或任务 ID");
 
     for (;;) {
         const waitMs = Math.min(DIRECT_IMAGE_POLL_INTERVAL_MS, remainingTimeoutMs(startedAt, timeoutSeconds));
@@ -84,9 +81,8 @@ export async function createDirectVideoTask(config: AiConfig, provider: DirectAI
         ? { ...protocol, headers: { ...protocol.headers, "X-DashScope-Async": "enable" } }
         : protocol;
     const payload = await requestDirectJSON(requestProtocol, plan.url, apiKey, plan.contentType, requestBody, undefined, signal);
-    const rawTaskId = protocol.readTaskId(payload);
-    if (!rawTaskId) throw new Error(protocol.readError(payload) || "视频接口没有返回任务 ID");
-    const taskId = provider === "tokendance" ? tokenDanceTaskID(plan.protocol, rawTaskId) : rawTaskId;
+    const taskId = protocol.readTaskId(payload);
+    if (!taskId) throw new Error(protocol.readError(payload) || "视频接口没有返回任务 ID");
     return {
         id: taskId,
         task_id: taskId,
@@ -123,7 +119,7 @@ async function prepareDirectRequest(config: AiConfig, provider: DirectAIProvider
     const channel = requireDirectChannel(config);
     const serialized = await serializeDirectBody(body);
     assertSafeDirectBody(serialized.body);
-    const plan = await apiPost<DirectRequestPlan & TokenDanceDirectRequestPlan>("/api/ai/direct-request", {
+    const plan = await apiPost<DirectRequestPlan>("/api/ai/direct-request", {
         channel: { protocol: channel.protocol, baseUrl: channel.baseUrl },
         model: config.model || config.videoModel,
         endpoint,
@@ -257,17 +253,13 @@ function assertSafeDirectBody(value: unknown) {
     if (isPlainRecord(value)) Object.values(value).forEach(assertSafeDirectBody);
 }
 
-async function uploadAndReplaceReferences(protocol: DirectProtocolAdapter, plan: DirectRequestPlan & TokenDanceDirectRequestPlan, references: DirectReference[], apiKey: string) {
+async function uploadAndReplaceReferences(protocol: DirectProtocolAdapter, plan: DirectRequestPlan, references: DirectReference[], apiKey: string) {
     const retained = references.filter((reference) => containsDirectMarker(plan.body, reference.marker));
     const uploaded = new Map<string, unknown>();
     await Promise.all(retained.map(async (reference) => {
         const spec = plan.uploads?.[reference.kind];
         if (!spec && plan.provider === "ark" && reference.kind === "image") {
             uploaded.set(reference.marker, await readFileAsDataUrl(reference.file));
-            return;
-        }
-        if (!spec && plan.provider === "tokendance" && reference.kind === "image") {
-            uploaded.set(reference.marker, plan.formData ? reference.file : await readFileAsDataUrl(reference.file));
             return;
         }
         if (!spec) throw new Error(`${plan.provider} 不支持上传本地${directReferenceKindName(reference.kind)}`);
@@ -323,7 +315,7 @@ function replaceDirectMarkers(value: unknown, uploaded: Map<string, unknown>): u
 }
 
 function restoreDirectFormData(value: unknown) {
-    if (!isPlainRecord(value)) throw new Error("TokenDance multipart 转译结果格式错误");
+    if (!isPlainRecord(value)) throw new Error("multipart 转译结果格式错误");
     const formData = new FormData();
     const append = (key: string, item: unknown) => {
         if (item instanceof File) formData.append(key, item, item.name);
@@ -351,8 +343,7 @@ async function requestDirectJSON(protocol: DirectProtocolAdapter, url: string, a
             signal: signal ? AbortSignal.any([controller.signal, signal]) : controller.signal,
         });
         const payload = await readDirectResponse(response);
-        const recoveryMessage = protocol.headers?.["X-App-URL"] ? tokenDanceRecoveryMessage(response.headers.get("TokenDance-Recovery-Action")) : "";
-        if (!response.ok) throw new Error(recoveryMessage || protocol.readError(payload) || `上游请求失败：${response.status}`);
+        if (!response.ok) throw new Error(protocol.readError(payload) || `上游请求失败：${response.status}`);
         const error = protocol.readError(payload);
         if (error) throw new Error(error);
         return payload;

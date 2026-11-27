@@ -3,11 +3,11 @@
 import localforage from "localforage";
 
 import { nanoid } from "nanoid";
+import { withBasePath } from "@/constant/env";
 import { createImageThumbnail } from "@/lib/image-thumbnail";
 import { readImageMeta } from "@/lib/image-utils";
 import { deleteAnonymousStorageFile, uploadAnonymousStorageFile } from "@/services/anonymous-storage";
 import { apiGet } from "@/services/api/request";
-import { comfyOutputStorageKey } from "@/services/api/workflow-generation";
 import { useUserStore } from "@/stores/use-user-store";
 
 export type UploadedImage = {
@@ -103,7 +103,7 @@ export function getImagePreviewRevision() {
 
 export async function ensureImagePreview(key: string, url?: string, storageKey?: string, source = storageKey || url || "", cachedOnly = false): Promise<string | undefined> {
     if (!key || !source) return undefined;
-    if (isLocalImageSource(url) || isComfyImageSource(storageKey) || isComfyImageSource(url)) {
+    if (isLocalImageSource(url)) {
         await deleteImagePreviews([key]);
         return undefined;
     }
@@ -176,7 +176,7 @@ async function loadImagePreview(key: string, source: string, epoch: number, url?
         if (!isCurrent()) return undefined;
 
         const resolvedUrl = url || (storageKey ? await resolveImageUrl(storageKey, "") : "");
-        if (!resolvedUrl || isLocalImageSource(resolvedUrl) || isComfyImageSource(resolvedUrl) || !isCurrent()) return undefined;
+        if (!resolvedUrl || isLocalImageSource(resolvedUrl) || !isCurrent()) return undefined;
 
         const response = await fetch(getProxyUrl(resolvedUrl));
         if (!response.ok || !isCurrent()) return undefined;
@@ -215,18 +215,6 @@ function isLocalImageSource(source?: string) {
     if (!value) return false;
     const lower = value.toLowerCase();
     return lower.startsWith("data:") || lower.startsWith("blob:") || lower.startsWith("image:") || (value.length > 256 && /^[a-z\d+/=\s]+$/i.test(value));
-}
-
-function isComfyImageSource(source?: string) {
-    if (!source) return false;
-    if (source.startsWith("comfy:")) return true;
-    try {
-        const parsed = new URL(source, "http://127.0.0.1:8189");
-        if (parsed.protocol === "https:") parsed.protocol = "http:";
-        return Boolean(comfyOutputStorageKey(parsed.href));
-    } catch {
-        return false;
-    }
 }
 
 function cacheImagePreview(key: string, source: string, blob: Blob) {
@@ -341,6 +329,9 @@ function isLocalNetworkHost(hostname: string) {
 }
 
 export function getProxyUrl(url: string): string {
+    if (url.startsWith("/api/")) {
+        return withBasePath(url);
+    }
     if (!url.startsWith("http://") && !url.startsWith("https://")) {
         return url;
     }
@@ -356,7 +347,7 @@ export function getProxyUrl(url: string): string {
     } catch {
         return url;
     }
-    return `/api/proxy-image?url=${encodeURIComponent(url)}`;
+    return withBasePath(`/api/proxy-image?url=${encodeURIComponent(url)}`);
 }
 
 export async function uploadImage(input: string | Blob, options: UploadImageOptions = {}): Promise<UploadedImage> {
@@ -412,12 +403,13 @@ export async function uploadRemoteImageToServer(url: string, filename: string): 
     const formData = new FormData();
     formData.append("file", blob, filename || "image-" + nanoid() + "." + imageExtension(blob.type));
     if (userProvider) formData.append("provider", JSON.stringify(toProviderPayload(userProvider)));
-    const uploadResponse = await fetch("/api/v1/files", { method: "POST", headers: { Authorization: "Bearer " + token }, body: formData });
+    const uploadResponse = await fetch(withBasePath("/api/v1/files"), { method: "POST", headers: { Authorization: "Bearer " + token }, body: formData });
     const payload = (await uploadResponse.json().catch(() => null)) as { code?: number; msg?: string; data?: UploadedImage } | null;
     if (!uploadResponse.ok || payload?.code !== 0 || !payload.data) throw new Error(payload?.msg || "服务端图片上传失败");
-    const meta = await readImageMeta(payload.data.url);
-    if (payload.data.storageKey?.startsWith("server:")) serverUrls.set(payload.data.storageKey.slice("server:".length), payload.data.url);
-    return { ...payload.data, width: payload.data.width || meta.width, height: payload.data.height || meta.height, mimeType: payload.data.mimeType || blob.type || "image/png", bytes: payload.data.bytes || blob.size };
+    const resolvedUrl = payload.data.url?.startsWith("/api/") ? withBasePath(payload.data.url) : payload.data.url;
+    const meta = await readImageMeta(resolvedUrl);
+    if (payload.data.storageKey?.startsWith("server:")) serverUrls.set(payload.data.storageKey.slice("server:".length), resolvedUrl);
+    return { ...payload.data, url: resolvedUrl, width: payload.data.width || meta.width, height: payload.data.height || meta.height, mimeType: payload.data.mimeType || blob.type || "image/png", bytes: payload.data.bytes || blob.size };
 }
 
 export function clearStorageConfigCache() {
@@ -437,7 +429,7 @@ export async function resolveImageUrl(storageKey?: string, fallback = "") {
     }
     if (storageKey.startsWith("server:")) {
         const id = storageKey.slice("server:".length);
-        if (fallback && !fallback.startsWith("blob:") && !fallback.includes("direct=1")) return fallback;
+        if (fallback && !fallback.startsWith("blob:") && !fallback.includes("direct=1")) return fallback.startsWith("/api/") ? withBasePath(fallback) : fallback;
         const localUrl = await resolveLocalImageUrl(storageKey).catch(() => "");
         if (localUrl) return localUrl;
         const cachedUrl = serverUrls.get(id);
@@ -455,7 +447,8 @@ export async function resolveImageUrl(storageKey?: string, fallback = "") {
                 if (!useUserStore.getState().token || !direct.isWebDAVDirectUnavailable(error)) throw error;
             }
         }
-        const url = info.publicUrl || `/api/files/${encodeURIComponent(id)}/content`;
+        const rawUrl = info.publicUrl || `/api/files/${encodeURIComponent(id)}/content`;
+        const url = rawUrl.startsWith("/api/") ? withBasePath(rawUrl) : rawUrl;
         serverUrls.set(id, url);
         return url;
     }
@@ -501,15 +494,16 @@ async function maybeUploadImageToServer(blob: Blob, tokenOverride?: string): Pro
     const formData = new FormData();
     formData.append("file", blob, `image-${nanoid()}.${imageExtension(blob.type)}`);
     if (userProvider) formData.append("provider", JSON.stringify(toProviderPayload(userProvider)));
-    const response = await fetch("/api/v1/files", { method: "POST", headers: { Authorization: `Bearer ${token}` }, body: formData });
+    const response = await fetch(withBasePath("/api/v1/files"), { method: "POST", headers: { Authorization: `Bearer ${token}` }, body: formData });
     const payload = (await response.json().catch(() => null)) as { code?: number; msg?: string; data?: UploadedImage } | null;
     if (!response.ok || payload?.code !== 0 || !payload.data) {
         if (!canUseGlobalProvider) return null;
         throw new Error(payload?.msg || "服务端图片上传失败");
     }
-    const meta = await readImageMeta(payload.data.url);
-    if (payload.data.storageKey?.startsWith("server:")) serverUrls.set(payload.data.storageKey.slice("server:".length), payload.data.url);
-    return { ...payload.data, width: payload.data.width || meta.width, height: payload.data.height || meta.height, mimeType: payload.data.mimeType || blob.type || "image/png", bytes: payload.data.bytes || blob.size };
+    const resolvedUrl = payload.data.url?.startsWith("/api/") ? withBasePath(payload.data.url) : payload.data.url;
+    const meta = await readImageMeta(resolvedUrl);
+    if (payload.data.storageKey?.startsWith("server:")) serverUrls.set(payload.data.storageKey.slice("server:".length), resolvedUrl);
+    return { ...payload.data, url: resolvedUrl, width: payload.data.width || meta.width, height: payload.data.height || meta.height, mimeType: payload.data.mimeType || blob.type || "image/png", bytes: payload.data.bytes || blob.size };
 }
 
 async function uploadWebDAVImageDirect(blob: Blob, filename: string, provider: UserWebDAVStorageProvider): Promise<UploadedImage | null> {
@@ -564,7 +558,7 @@ export async function imageToDataUrl(image: { url?: string; dataUrl?: string; st
         image.url && !image.url.startsWith("blob:") ? image.url : "",
         localUrl,
         resolvedUrl,
-        serverObjectId && !directGuestObject ? `/api/files/${encodeURIComponent(serverObjectId)}/content` : "",
+        serverObjectId && !directGuestObject ? withBasePath(`/api/files/${encodeURIComponent(serverObjectId)}/content`) : "",
     ].filter((url, index, list): url is string => Boolean(url) && list.indexOf(url) === index);
     if (!urls.length) return "";
     let lastError = "";
@@ -766,7 +760,7 @@ async function deleteServerImage(storageKey: string) {
         await store.removeItem(storageKey);
         return;
     }
-    const response = await fetch(`/api/v1/files/${encodeURIComponent(id)}`, {
+    const response = await fetch(withBasePath(`/api/v1/files/${encodeURIComponent(id)}`), {
         method: "DELETE",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
         body: JSON.stringify(provider ? { provider: toProviderPayload(provider) } : {}),

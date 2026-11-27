@@ -4,10 +4,10 @@ import { useMemo } from "react";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 
-import { directAIProviderForProtocol, isWorkflowProtocol, type DirectAIProvider, type ModelChannelProtocol } from "@/lib/model-channel";
-import type { WorkflowRef, WorkflowSummary } from "@/lib/workflow-channel";
+import { directAIProviderForProtocol, type DirectAIProvider, type ModelChannelProtocol } from "@/lib/model-channel";
 import { apiGet } from "@/services/api/request";
 import type { AdminPublicSettings } from "@/services/api/admin";
+import { formatSub2APIChannelId, sub2APIKeyDisplayLabel, SUB2API_CHANNEL_PREFIX, type Sub2APIKeysPayload } from "@/services/api/sub2api";
 import { useUserStore } from "@/stores/use-user-store";
 
 export type LocalModelChannel = {
@@ -18,11 +18,6 @@ export type LocalModelChannel = {
     apiKey: string;
     models: string[];
     modelCapabilities?: ModelCapabilities;
-    uploadApiKey?: string;
-    bridgeId?: string;
-    comfyUrl?: string;
-    workflowDir?: string;
-    workflowSummaries?: WorkflowSummary[];
 };
 
 export type VideoMultiPromptItem = { prompt: string; duration: string };
@@ -38,10 +33,6 @@ export type AiConfig = {
     videoModel: string;
     textModel: string;
     audioModel: string;
-    imageWorkflowRef?: WorkflowRef;
-    videoWorkflowRef?: WorkflowRef;
-    audioWorkflowRef?: WorkflowRef;
-    workflowSyncTouched?: boolean;
     audioVoice: string;
     audioFormat: string;
     audioSpeed: string;
@@ -93,11 +84,9 @@ export type AiConfig = {
         image: string;
         video: string;
         text: string;
-        workflow: string;
-        workflowAgent: string;
     };
     localChannels: LocalModelChannel[];
-    publicChannels: Array<{ id?: string; protocol?: LocalModelChannel["protocol"]; name?: string; baseUrl?: string; models?: string[]; modelCapabilities?: ModelCapabilities; parameterTranslationModels?: string[]; workflows?: WorkflowSummary[]; weight?: number; timeout?: number; enabled?: boolean; remark?: string }>;
+    publicChannels: Array<{ id?: string; protocol?: LocalModelChannel["protocol"]; name?: string; baseUrl?: string; models?: string[]; modelCapabilities?: ModelCapabilities; parameterTranslationModels?: string[]; weight?: number; timeout?: number; enabled?: boolean; remark?: string }>;
     syncStorageConfig: boolean;
     syncWebDAVStorageConfig: boolean;
     activeChannelId: string;
@@ -113,13 +102,13 @@ export type ModelCapabilities = Partial<Record<string, ModelCapability>>;
 
 export const defaultConfig: AiConfig = {
     channelMode: "local",
-    baseUrl: "https://api.openai.com",
+    baseUrl: "",
     apiKey: "",
-    model: "gpt-image-2",
-    imageModel: "gpt-image-2",
-    videoModel: "grok-imagine-video",
-    textModel: "gpt-5.5",
-    audioModel: "gpt-4o-mini-tts",
+    model: "",
+    imageModel: "",
+    videoModel: "",
+    textModel: "",
+    audioModel: "",
     audioVoice: "alloy",
     audioFormat: "mp3",
     audioSpeed: "1",
@@ -171,8 +160,6 @@ export const defaultConfig: AiConfig = {
         image: "",
         video: "",
         text: "",
-        workflow: "",
-        workflowAgent: "",
     },
     localChannels: [],
     publicChannels: [],
@@ -187,11 +174,13 @@ export const defaultConfig: AiConfig = {
 
 type ConfigStore = {
     config: AiConfig;
+    sub2apiState: Sub2APIKeysPayload | null;
     publicSettings: AdminPublicSettings | null;
     isPublicSettingsLoading: boolean;
     isConfigOpen: boolean;
     shouldPromptContinue: boolean;
     updateConfig: <K extends keyof AiConfig>(key: K, value: AiConfig[K]) => void;
+    applySub2APIPayload: (payload: Sub2APIKeysPayload) => void;
     loadPublicSettings: () => Promise<void>;
     isAiConfigReady: (config: AiConfig, model: string) => boolean;
     openConfigDialog: (shouldPromptContinue?: boolean) => void;
@@ -199,45 +188,21 @@ type ConfigStore = {
     clearPromptContinue: () => void;
 };
 
-function resolveEffectiveConfig(config: AiConfig, modelChannel: AdminPublicSettings["modelChannel"] | null, canUseRemoteChannel: boolean) {
-    const channelMode = canUseRemoteChannel ? (modelChannel?.allowCustomChannel ? config.channelMode : "remote") : "local";
-    if (channelMode === "local" || !modelChannel) {
-        const localChannels = normalizeLocalChannels(config);
-        const modelChannels = localChannels.filter((channel) => !isWorkflowProtocol(channel.protocol));
-        return {
-            ...config,
-            channelMode,
-            localChannels,
-            models: normalizeModelList(modelChannels.flatMap((channel) => channel.models)),
-            publicChannels: modelChannel?.channels || [],
-        };
-    }
-    const models = modelChannel.availableModels;
-    const textModels = filterChannelModelsByCapability(modelChannel.channels, "text", models);
-    const imageModels = filterChannelModelsByCapability(modelChannel.channels, "image", models);
-    const videoModels = filterChannelModelsByCapability(modelChannel.channels, "video", models);
-    const audioModels = filterChannelModelsByCapability(modelChannel.channels, "audio", models);
-    const fallbackTextModel = validDefault(modelChannel.defaultTextModel, textModels) || preferredModel(textModels, isTextModelName) || textModels[0] || "";
-    const fallbackModel = validDefault(modelChannel.defaultModel, textModels) || fallbackTextModel;
-    const fallbackImageModel = validDefault(modelChannel.defaultImageModel, imageModels) || preferredModel(imageModels, isImageModelName) || imageModels[0] || "";
-    const fallbackVideoModel = validDefault(modelChannel.defaultVideoModel, videoModels) || preferredModel(videoModels, isVideoModelName) || videoModels[0] || "";
-    const fallbackAudioModel = preferredModel(audioModels, isAudioModelName) || audioModels[0] || "";
+function resolveEffectiveConfig(config: AiConfig, modelChannel: AdminPublicSettings["modelChannel"] | null) {
+    const localChannels = normalizeLocalChannels(config);
+    const models = normalizeModelList(localChannels.flatMap((channel) => channel.models));
     return {
         ...config,
-        channelMode,
+        channelMode: "local" as const,
+        localChannels,
         models,
-        imageModels,
-        videoModels,
-        textModels,
-        audioModels,
-        model: textModels.includes(config.model) ? config.model : fallbackModel,
-        imageModel: imageModels.includes(config.imageModel) ? config.imageModel : fallbackImageModel,
-        videoModel: videoModels.includes(config.videoModel) ? config.videoModel : fallbackVideoModel,
-        textModel: textModels.includes(config.textModel) ? config.textModel : fallbackTextModel || fallbackModel,
-        audioModel: audioModels.includes(config.audioModel) ? config.audioModel : fallbackAudioModel,
-        systemPrompt: "",
-        systemPrompts: { ...defaultConfig.systemPrompts, ...(modelChannel.systemPrompts || {}) },
-        publicChannels: modelChannel.channels || [],
+        imageModels: filterChannelModelsByCapability(localChannels, "image"),
+        videoModels: filterChannelModelsByCapability(localChannels, "video"),
+        textModels: filterChannelModelsByCapability(localChannels, "text"),
+        audioModels: filterChannelModelsByCapability(localChannels, "audio"),
+        model: config.model || config.textModel || "",
+        systemPrompts: { ...defaultConfig.systemPrompts, ...(modelChannel?.systemPrompts || {}), ...(config.systemPrompts || {}) },
+        publicChannels: [],
     };
 }
 
@@ -332,7 +297,8 @@ function isImageModelName(model: string) {
 
 function isAudioModelName(model: string) {
     const value = model.toLowerCase();
-    return value.includes("audio") || value.includes("tts") || value.includes("speech") || value.includes("voice") || value.includes("music") || value.includes("sound") || value.includes("elevenlabs") || value.includes("suno") || value.includes("lyrics") || value.includes("vocal") || value.includes("midi") || value.includes("wav");
+    const base = value.split("/").pop() || value;
+    return base === "tts" || value.includes("audio") || value.includes("tts") || value.includes("speech") || value.includes("voice") || value.includes("music") || value.includes("sound") || value.includes("elevenlabs") || value.includes("suno") || value.includes("lyrics") || value.includes("vocal") || value.includes("midi") || value.includes("wav");
 }
 
 function isTextModelName(model: string) {
@@ -368,7 +334,7 @@ export function filterModelsByCapability(models: string[], capability?: ModelCap
 
 export function filterChannelModelsByCapability(channels: Array<{ protocol?: LocalModelChannel["protocol"]; models: string[]; modelCapabilities?: ModelCapabilities }>, capability: ModelCapability, allowedModels?: string[]) {
     const allowed = allowedModels ? new Set(allowedModels) : null;
-    return normalizeModelList(channels.flatMap((channel) => isWorkflowProtocol(channel.protocol || "") ? [] : filterModelsByCapability(channel.models, capability, channel.protocol || "", channel.modelCapabilities))).filter((model) => !allowed || allowed.has(model));
+    return normalizeModelList(channels.flatMap((channel) => filterModelsByCapability(channel.models, capability, channel.protocol || "", channel.modelCapabilities))).filter((model) => !allowed || allowed.has(model));
 }
 
 export function selectableModelsByCapability(config: AiConfig, capability?: ModelCapability) {
@@ -389,14 +355,40 @@ export function resolveModelForCapability(config: AiConfig, currentModel: string
 }
 
 function isAiConfigReady(config: AiConfig, model: string) {
-    const channel = localChannelForActiveModel({ ...config, model });
-    return Boolean(model.trim()) && (config.channelMode === "remote" || Boolean(channel?.baseUrl.trim() && channel?.apiKey.trim()));
+    const trimmed = model.trim();
+    if (!trimmed) return false;
+    const channel = localChannelForActiveModel({ ...config, model: trimmed });
+    return Boolean(channel?.id?.startsWith(SUB2API_CHANNEL_PREFIX) && channel.models.includes(trimmed));
+}
+
+function buildSub2APILocalChannels(payload: Sub2APIKeysPayload): LocalModelChannel[] {
+    return (payload.keys || [])
+        .filter((key) => key.enabled && key.available)
+        .map((key) => {
+            const audioSet = new Set(key.audioModels || []);
+            const modelCapabilities: ModelCapabilities = {};
+            for (const m of key.models || []) {
+                if (audioSet.has(m)) {
+                    modelCapabilities[m] = "audio";
+                }
+            }
+            return {
+                id: key.channelId || formatSub2APIChannelId(key.id),
+                protocol: (key.protocol || "openai") as ModelChannelProtocol,
+                name: sub2APIKeyDisplayLabel(key),
+                baseUrl: "sub2api://gateway",
+                apiKey: "",
+                models: Array.isArray(key.models) ? key.models : [],
+                modelCapabilities,
+            };
+        });
 }
 
 export const useConfigStore = create<ConfigStore>()(
     persist(
         (set, get) => ({
             config: defaultConfig,
+            sub2apiState: null,
             publicSettings: null,
             isPublicSettingsLoading: false,
             isConfigOpen: false,
@@ -408,6 +400,45 @@ export const useConfigStore = create<ConfigStore>()(
                         [key]: value,
                     },
                 })),
+            applySub2APIPayload: (payload) =>
+                set((state) => {
+                    const localChannels = buildSub2APILocalChannels(payload);
+                    const models = normalizeModelList(localChannels.flatMap((ch) => ch.models));
+                    const defaults = payload.defaults;
+                    const imageChannelId = formatSub2APIChannelId(defaults.image?.keyId || 0);
+                    const videoChannelId = formatSub2APIChannelId(defaults.video?.keyId || 0);
+                    const textChannelId = formatSub2APIChannelId(defaults.text?.keyId || 0);
+                    const audioChannelId = formatSub2APIChannelId(defaults.audio?.keyId || 0);
+                    const imageModel = defaults.image?.model || "";
+                    const videoModel = defaults.video?.model || "";
+                    const textModel = defaults.text?.model || "";
+                    const audioModel = defaults.audio?.model || "";
+                    return {
+                        sub2apiState: payload,
+                        config: {
+                            ...state.config,
+                            channelMode: "local",
+                            baseUrl: "",
+                            apiKey: "",
+                            localChannels,
+                            models,
+                            imageModels: filterChannelModelsByCapability(localChannels, "image"),
+                            videoModels: filterChannelModelsByCapability(localChannels, "video"),
+                            textModels: filterChannelModelsByCapability(localChannels, "text"),
+                            audioModels: filterChannelModelsByCapability(localChannels, "audio"),
+                            imageChannelId,
+                            videoChannelId,
+                            textChannelId,
+                            audioChannelId,
+                            activeChannelId: textChannelId || imageChannelId || videoChannelId || audioChannelId || "",
+                            imageModel,
+                            videoModel,
+                            textModel,
+                            audioModel,
+                            model: textModel || imageModel || videoModel || audioModel || "",
+                        },
+                    };
+                }),
             loadPublicSettings: async () => {
                 if (get().isPublicSettingsLoading) return;
                 set({ isPublicSettingsLoading: true });
@@ -427,31 +458,38 @@ export const useConfigStore = create<ConfigStore>()(
             partialize: (state) => ({ config: state.config }),
             merge: (persisted, current) => {
                 const persistedState = (persisted || {}) as Partial<ConfigStore>;
-                const persistedConfig = (persistedState.config || {}) as Partial<AiConfig>;
-                const config = { ...defaultConfig, ...persistedConfig };
+                const {
+                    imageWorkflowRef: _ignoredImageWorkflowRef,
+                    videoWorkflowRef: _ignoredVideoWorkflowRef,
+                    audioWorkflowRef: _ignoredAudioWorkflowRef,
+                    workflowSyncTouched: _ignoredWorkflowSyncTouched,
+                    publicChannels: _ignoredPublicChannels,
+                    ...persistedConfig
+                } = (persistedState.config || {}) as Partial<AiConfig> & Record<string, unknown>;
+                const config = { ...defaultConfig, ...(persistedConfig as Partial<AiConfig>) };
                 const localChannels = normalizeLocalChannels(config);
-                const modelChannels = localChannels.filter((channel) => !isWorkflowProtocol(channel.protocol));
-                const localModels = normalizeModelList(modelChannels.flatMap((channel) => channel.models));
+                const localModels = normalizeModelList(localChannels.flatMap((channel) => channel.models));
                 return {
                     ...current,
                     config: {
                         ...config,
                         localChannels,
+                        publicChannels: [],
                         models: localModels,
-                        baseUrl: modelChannels[0]?.baseUrl || config.baseUrl,
-                        apiKey: modelChannels[0]?.apiKey || config.apiKey,
-                        imageChannelId: config.imageChannelId || modelChannels[0]?.id || "",
-                        videoChannelId: config.videoChannelId || modelChannels[0]?.id || "",
-                        textChannelId: config.textChannelId || modelChannels[0]?.id || "",
-                        audioChannelId: config.audioChannelId || modelChannels[0]?.id || "",
+                        baseUrl: "",
+                        apiKey: "",
+                        imageChannelId: config.imageChannelId || "",
+                        videoChannelId: config.videoChannelId || "",
+                        textChannelId: config.textChannelId || "",
+                        audioChannelId: config.audioChannelId || "",
                         activeChannelId: config.activeChannelId || "",
                         syncStorageConfig: config.syncStorageConfig === true,
                         syncWebDAVStorageConfig: config.syncWebDAVStorageConfig === true,
-                        channelMode: config.channelMode || "remote",
-                        imageModel: config.imageModel || config.model,
-                        videoModel: config.videoModel || "grok-imagine-video",
-                        textModel: config.textModel || config.model,
-                        audioModel: config.audioModel || defaultConfig.audioModel,
+                        channelMode: "local",
+                        imageModel: config.imageModel || "",
+                        videoModel: config.videoModel || "",
+                        textModel: config.textModel || "",
+                        audioModel: config.audioModel || "",
                         audioVoice: config.audioVoice || defaultConfig.audioVoice,
                         audioFormat: config.audioFormat || defaultConfig.audioFormat,
                         audioSpeed: config.audioSpeed || defaultConfig.audioSpeed,
@@ -463,7 +501,11 @@ export const useConfigStore = create<ConfigStore>()(
                         glmTtsFormat: config.glmTtsFormat || defaultConfig.glmTtsFormat,
                         glmTtsSpeed: config.glmTtsSpeed || defaultConfig.glmTtsSpeed,
                         geminiTtsVoice: config.geminiTtsVoice || defaultConfig.geminiTtsVoice,
-                        systemPrompts: { ...defaultConfig.systemPrompts, ...(config.systemPrompts || {}) },
+                        systemPrompts: {
+                            image: config.systemPrompts?.image || defaultConfig.systemPrompts.image,
+                            video: config.systemPrompts?.video || defaultConfig.systemPrompts.video,
+                            text: config.systemPrompts?.text || defaultConfig.systemPrompts.text,
+                        },
                         audioInstructions: config.audioInstructions || "",
                         videoSeconds: config.videoSeconds || "6",
                         videoMode: config.videoMode || "std",
@@ -477,10 +519,10 @@ export const useConfigStore = create<ConfigStore>()(
                         videoWatermark: config.videoWatermark || "false",
                         videoCharacterOrientation: config.videoCharacterOrientation === "image" ? "image" : "video",
                         canvasImageCount: config.canvasImageCount || "1",
-                        imageModels: filterChannelModelsByCapability(modelChannels, "image"),
-                        videoModels: filterChannelModelsByCapability(modelChannels, "video"),
-                        textModels: filterChannelModelsByCapability(modelChannels, "text"),
-                        audioModels: filterChannelModelsByCapability(modelChannels, "audio"),
+                        imageModels: filterChannelModelsByCapability(localChannels, "image"),
+                        videoModels: filterChannelModelsByCapability(localChannels, "video"),
+                        textModels: filterChannelModelsByCapability(localChannels, "text"),
+                        audioModels: filterChannelModelsByCapability(localChannels, "audio"),
                     },
                 };
             },
@@ -495,10 +537,7 @@ function normalizeModelList(models: string[]) {
 export function useEffectiveConfig() {
     const config = useConfigStore((state) => state.config);
     const modelChannel = useConfigStore((state) => state.publicSettings?.modelChannel || null);
-    const token = useUserStore((state) => state.token);
-    const user = useUserStore((state) => state.user);
-    const canUseRemoteChannel = Boolean(token && user && (user.role === "admin" || modelChannel?.allowUserRemoteChannel === true));
-    return useMemo(() => resolveEffectiveConfig(config, modelChannel, canUseRemoteChannel), [canUseRemoteChannel, config, modelChannel]);
+    return useMemo(() => resolveEffectiveConfig(config, modelChannel), [config, modelChannel]);
 }
 
 export function buildApiUrl(baseUrl: string, path: string) {
@@ -532,58 +571,46 @@ function normalizeVersionedBaseUrl(baseUrl: string) {
 
 export function normalizeLocalChannels(config: Partial<AiConfig>): LocalModelChannel[] {
     const channels = Array.isArray(config.localChannels) ? config.localChannels : [];
-    const normalized: LocalModelChannel[] = channels.map((channel, index) => ({
-        id: channel.id || `local-${index + 1}`,
-        protocol: channel.protocol || "openai",
-        name: typeof channel.name === "string" ? channel.name : `本地渠道 ${index + 1}`,
-        baseUrl: channel.baseUrl || "",
-        apiKey: channel.apiKey || "",
-        models: Array.isArray(channel.models) ? channel.models.filter(Boolean) : [],
-        modelCapabilities: channel.modelCapabilities || {},
-        ...(isWorkflowProtocol(channel.protocol || "") ? {
-            uploadApiKey: channel.uploadApiKey || "",
-            bridgeId: channel.bridgeId || "",
-            comfyUrl: channel.comfyUrl || "",
-            workflowDir: channel.workflowDir || "",
-            workflowSummaries: Array.isArray(channel.workflowSummaries) ? channel.workflowSummaries : [],
-        } : {}),
-    }));
-    if (!normalized.length) {
-        normalized.push({ id: "local-default", protocol: "openai", name: "本地直连", baseUrl: config.baseUrl || defaultConfig.baseUrl, apiKey: config.apiKey || "", models: Array.isArray(config.models) ? config.models.filter(Boolean) : [] });
-    }
-    return normalized;
+    return channels
+        .filter((channel) => Boolean(channel?.id?.startsWith(SUB2API_CHANNEL_PREFIX)))
+        .map((channel, index) => ({
+            id: channel.id,
+            protocol: channel.protocol || "openai",
+            name: typeof channel.name === "string" ? channel.name : `Key #${index + 1}`,
+            baseUrl: "sub2api://gateway",
+            apiKey: "",
+            models: Array.isArray(channel.models) ? channel.models.filter(Boolean) : [],
+            modelCapabilities: channel.modelCapabilities || {},
+        }));
 }
 
 export function channelIdForActiveModel(config: AiConfig) {
-    const channels = (config.channelMode === "remote" ? config.publicChannels : normalizeLocalChannels(config)).filter((channel) => !isWorkflowProtocol(channel.protocol || ""));
-    const selectedChannelId = config.model === config.imageModel ? config.imageChannelId : config.model === config.videoModel ? config.videoChannelId : config.model === config.audioModel ? config.audioChannelId : config.model === config.textModel ? config.textChannelId : "";
-    const selectedChannel = channels.find((channel) => channel.id === selectedChannelId);
-    if (config.activeChannelId && channels.some((channel) => channel.id === config.activeChannelId && channel.models?.includes(config.model))) return config.activeChannelId;
-    if (selectedChannel?.protocol === "gemini" || selectedChannel?.protocol === "autodl") return selectedChannelId;
-    if (!selectedChannel) {
-        const geminiChannel = channels.find((channel) => channel.protocol === "gemini" && (channel.models || []).includes(config.model));
-        if (geminiChannel) return geminiChannel.id || "";
+    const channels = normalizeLocalChannels(config);
+    if (config.activeChannelId && channels.some((channel) => channel.id === config.activeChannelId && channel.models?.includes(config.model))) {
+        return config.activeChannelId;
     }
+    const selectedChannelId = config.model === config.imageModel ? config.imageChannelId : config.model === config.videoModel ? config.videoChannelId : config.model === config.audioModel ? config.audioChannelId : config.model === config.textModel ? config.textChannelId : "";
+    if (selectedChannelId && channels.some((channel) => channel.id === selectedChannelId && channel.models?.includes(config.model))) {
+        return selectedChannelId;
+    }
+    if (config.activeChannelId) return config.activeChannelId;
+    if (selectedChannelId) return selectedChannelId;
     if (modelMatchesCapability(config.model, "image") && config.imageChannelId) return config.imageChannelId;
     if (modelMatchesCapability(config.model, "video") && config.videoChannelId) return config.videoChannelId;
     if (modelMatchesCapability(config.model, "audio") && config.audioChannelId) return config.audioChannelId;
     if (modelMatchesCapability(config.model, "text") && config.textChannelId) return config.textChannelId;
-    if (config.activeChannelId) return config.activeChannelId;
-    if (config.model === config.videoModel) return config.videoChannelId;
-    if (config.model === config.textModel) return config.textChannelId;
-    if (config.model === config.audioModel) return config.audioChannelId;
-    return config.imageChannelId;
+    return "";
 }
 
 export function localChannelForActiveModel(config: AiConfig) {
-    const channels = normalizeLocalChannels(config).filter((channel) => !isWorkflowProtocol(channel.protocol));
+    const channels = normalizeLocalChannels(config);
     const preferredId = channelIdForActiveModel(config);
     return channels.find((channel) => channel.id === preferredId && channel.models.includes(config.model)) || channels.find((channel) => channel.models.includes(config.model)) || channels.find((channel) => channel.id === preferredId) || channels[0];
 }
 
 export function channelProtocolForConfig(config: AiConfig): LocalModelChannel["protocol"] {
     const channel = config.channelMode === "remote"
-        ? config.publicChannels.find((item) => item.id === channelIdForActiveModel(config)) || config.publicChannels.find((item) => !isWorkflowProtocol(item.protocol || ""))
+        ? config.publicChannels.find((item) => item.id === channelIdForActiveModel(config)) || config.publicChannels[0]
         : localChannelForActiveModel(config);
     return channel?.protocol || "openai";
 }

@@ -34,16 +34,15 @@ func StopCanvasTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var input struct {
-		Kind     string `json:"kind"`
-		ID       string `json:"id"`
-		Workflow bool   `json:"workflow"`
-		Source   string `json:"source"`
+		Kind   string `json:"kind"`
+		ID     string `json:"id"`
+		Source string `json:"source"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
 		Fail(w, "请求参数无效")
 		return
 	}
-	stopped, err := service.StopCanvasTask(user.ID, input.Kind, input.ID, input.Workflow, input.Source)
+	stopped, err := service.StopCanvasTask(user.ID, input.Kind, input.ID, input.Source)
 	if err != nil {
 		FailError(w, err)
 		return
@@ -69,11 +68,12 @@ func CreateCanvasImageTask(w http.ResponseWriter, r *http.Request) {
 	}
 	channelID = firstNonEmpty(channelID, r.Header.Get("X-Model-Channel-ID"))
 	userChannelID := r.Header.Get(userModelChannelHeader)
-	if strings.TrimSpace(channelID) == "" && strings.TrimSpace(userChannelID) == "" {
+	sub2apiKeyHdr := r.Header.Get(sub2APIKeyIDHeader)
+	if strings.TrimSpace(channelID) == "" && strings.TrimSpace(userChannelID) == "" && strings.TrimSpace(sub2apiKeyHdr) == "" {
 		Fail(w, "缺少模型渠道")
 		return
 	}
-	channel, resolvedUserChannelID, err := selectAIRequestChannel(user, modelName, channelID, userChannelID, true)
+	channel, resolvedUserChannelID, _, err := selectAIRequestChannelWithKey(user, modelName, channelID, userChannelID, sub2apiKeyHdr, endpoint)
 	if err != nil {
 		log.Printf("canvas image task select channel failed: model=%s err=%v", modelName, err)
 		failAIChannelSelect(w, err, "AI 接口请求失败")
@@ -197,11 +197,12 @@ func CreateCanvasAudioTask(w http.ResponseWriter, r *http.Request) {
 	}
 	channelID = firstNonEmpty(channelID, r.Header.Get("X-Model-Channel-ID"))
 	userChannelID := r.Header.Get(userModelChannelHeader)
-	if strings.TrimSpace(channelID) == "" && strings.TrimSpace(userChannelID) == "" {
+	sub2apiKeyHdr := r.Header.Get(sub2APIKeyIDHeader)
+	if strings.TrimSpace(channelID) == "" && strings.TrimSpace(userChannelID) == "" && strings.TrimSpace(sub2apiKeyHdr) == "" {
 		Fail(w, "缺少模型渠道")
 		return
 	}
-	channel, resolvedUserChannelID, err := selectAIRequestChannel(user, modelName, channelID, userChannelID, true)
+	channel, resolvedUserChannelID, _, err := selectAIRequestChannelWithKey(user, modelName, channelID, userChannelID, sub2apiKeyHdr, endpoint)
 	if err != nil {
 		log.Printf("canvas audio task select channel failed: model=%s err=%v", modelName, err)
 		failAIChannelSelect(w, err, "AI 接口请求失败")

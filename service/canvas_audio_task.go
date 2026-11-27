@@ -18,10 +18,6 @@ type CanvasAudioTaskCreateInput struct {
 	ChannelID       string
 	UserChannelID   string
 	ChannelName     string
-	WorkflowRef     string
-	Credits         float64
-	BillingName     string
-	BillingPath     string
 	Prompt          string
 	Endpoint        string
 	ContentType     string
@@ -41,8 +37,6 @@ func CreateCanvasAudioTask(input CanvasAudioTaskCreateInput) (model.CanvasAudioT
 		ChannelID:       strings.TrimSpace(input.ChannelID),
 		UserChannelID:   strings.TrimSpace(input.UserChannelID),
 		ChannelName:     strings.TrimSpace(input.ChannelName),
-		WorkflowRef:     input.WorkflowRef,
-		Credits:         input.Credits,
 		Status:          "queued",
 		Progress:        0,
 		Prompt:          strings.TrimSpace(input.Prompt),
@@ -52,13 +46,7 @@ func CreateCanvasAudioTask(input CanvasAudioTaskCreateInput) (model.CanvasAudioT
 		CreatedAt:       current,
 		UpdatedAt:       current,
 	}
-	saved := task
-	var err error
-	if input.WorkflowRef != "" {
-		err = ConsumeUserCredits(task.UserID, input.BillingName, task.Credits, input.BillingPath, &task)
-	} else {
-		saved, err = repository.SaveCanvasAudioTask(task)
-	}
+	saved, err := repository.SaveCanvasAudioTask(task)
 	if err == nil {
 		WakeVideoTaskPoller()
 	}
