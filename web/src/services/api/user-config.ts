@@ -1,10 +1,9 @@
 import { apiGet, apiPost } from "@/services/api/request";
 import type { AiConfig } from "@/stores/use-config-store";
-import type { ChannelTranslation } from "@/lib/channel-parameter-translation";
 import { toProviderPayload, type UserS3StorageProvider, type UserStorageProvider, type UserWebDAVStorageProvider } from "@/services/image-storage";
 
 export type UserConfigPayload = {
-    modelConfig?: Partial<AiConfig> & { channelTranslations?: ChannelTranslation[] };
+    modelConfig?: Partial<AiConfig>;
     storageProvider?: {
         s3?: Partial<UserS3StorageProvider>;
         webdav?: Partial<UserWebDAVStorageProvider>;
@@ -29,8 +28,8 @@ export async function fetchUserConfig(token: string) {
     return apiGet<UserConfigPayload>("/api/v1/user-config", undefined, token);
 }
 
-export async function syncUserModelConfig(token: string, config: AiConfig, channelTranslations?: ChannelTranslation[]) {
-    return apiPost<UserConfigPayload>("/api/v1/user-config/model", { config: { ...config, ...(channelTranslations === undefined ? {} : { channelTranslations }) } }, token);
+export async function syncUserModelConfig(token: string, config: AiConfig) {
+    return apiPost<UserConfigPayload>("/api/v1/user-config/model", { config }, token);
 }
 
 export type UserStorageProviders = {

@@ -36,7 +36,7 @@ type VersionReleaseModalProps = {
 };
 
 export function VersionReleaseModal({ className, style }: VersionReleaseModalProps) {
-    const { open, setOpen, openReleaseModal, latestVersion, releases, checking, hasNewVersion, checkLatestRelease } = useVersionCheck();
+    const { open, setOpen, latestVersion, releases, checking, hasNewVersion, checkLatestRelease } = useVersionCheck();
 
     return (
         <>
@@ -44,7 +44,7 @@ export function VersionReleaseModal({ className, style }: VersionReleaseModalPro
                 type="button"
                 className={className || "shrink-0 cursor-pointer text-xs font-medium text-stone-500 transition hover:text-stone-950 dark:text-stone-400 dark:hover:text-white"}
                 style={style}
-                onClick={openReleaseModal}
+                onClick={() => setOpen(true)}
                 title="查看版本更新"
             >
                 <span className="relative inline-flex">
@@ -64,7 +64,8 @@ export function VersionReleaseModal({ className, style }: VersionReleaseModalPro
                             <button
                                 type="button"
                                 className="cursor-pointer bg-transparent p-0 text-[11px] font-normal text-stone-400 underline-offset-2 transition hover:text-stone-700 hover:underline dark:text-stone-500 dark:hover:text-stone-300"
-                                onClick={() => void checkLatestRelease(true)}
+                                disabled={checking}
+                                onClick={() => void checkLatestRelease()}
                             >
                                 {checking ? "检查中..." : "检查更新"}
                             </button>

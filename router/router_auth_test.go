@@ -5,6 +5,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/tigerowo/infinite-canvas/service"
 )
 
 func TestRemovedLocalAuthRoutesReturn404(t *testing.T) {
@@ -50,7 +52,27 @@ func TestRemovedCreditRoutesReturn404(t *testing.T) {
 	}
 }
 
-func TestRemovedWorkflowRoutesReturn404AndAutoDLRemainsRegistered(t *testing.T) {
+func TestRemovedAudioGenerationRoutesReturn404(t *testing.T) {
+	engine := New()
+	for _, route := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/api/v1/audio/speech"},
+		{http.MethodGet, "/api/v1/tts/voices"},
+		{http.MethodPost, "/api/v1/canvas/audio-tasks"},
+		{http.MethodGet, "/api/v1/canvas/audio-tasks/example"},
+	} {
+		req := httptest.NewRequest(route.method, route.path, nil)
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("%s %s returned %d, want 404", route.method, route.path, rec.Code)
+		}
+	}
+}
+
+func TestRemovedWorkflowRoutesReturn404(t *testing.T) {
 	engine := New()
 	cases := []struct {
 		method string
@@ -92,12 +114,37 @@ func TestRemovedWorkflowRoutesReturn404AndAutoDLRemainsRegistered(t *testing.T) 
 			t.Fatalf("%s %s returned %d, want 404", tc.method, tc.path, rec.Code)
 		}
 	}
+}
 
-	req := httptest.NewRequest(http.MethodPost, "/api/ai/autodl/workflows", strings.NewReader(`{}`))
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	engine.ServeHTTP(rec, req)
-	if rec.Code == http.StatusNotFound {
-		t.Fatal("POST /api/ai/autodl/workflows should remain registered")
+func TestRemovedGenerationRoutesReturn404WithoutUpstreamRequests(t *testing.T) {
+	client := service.SafeProxyHTTPClient()
+	transport := client.Transport
+	client.Transport = retiredGenerationTransport{t: t}
+	t.Cleanup(func() { client.Transport = transport })
+
+	engine := New()
+	for _, tc := range []struct {
+		path string
+		body string
+	}{
+		{"/api/ai/direct-request", `{"channel":{"protocol":"autodl","baseUrl":"https://upstream.invalid"},"model":"minimax_h3_b99_002","endpoint":"/videos","body":{"prompt":"scene"}}`},
+		{"/api/ai/autodl/workflows", `{"baseUrl":"https://upstream.invalid"}`},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			engine.ServeHTTP(rec, req)
+			if rec.Code != http.StatusNotFound {
+				t.Fatalf("POST %s returned %d, want 404", tc.path, rec.Code)
+			}
+		})
 	}
+}
+
+type retiredGenerationTransport struct{ t *testing.T }
+
+func (transport retiredGenerationTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	transport.t.Errorf("unexpected upstream request: %s %s", req.Method, req.URL)
+	return nil, http.ErrNotSupported
 }

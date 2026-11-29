@@ -44,7 +44,6 @@ func TestSub2APIVideoTaskOriginalKeyPolling(t *testing.T) {
 		pollVideoURL    = ""
 		seenPollAuth    string
 		seenPollPath    string
-		createJobNumber int
 	)
 
 	adminServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -63,11 +62,16 @@ func TestSub2APIVideoTaskOriginalKeyPolling(t *testing.T) {
 			return
 		}
 		if r.Method == http.MethodPost && r.URL.Path == "/v1/videos" {
-			mu.Lock()
-			createJobNumber++
-			jobID := fmt.Sprintf("vid_job_%d", createJobNumber)
-			mu.Unlock()
-			_, _ = fmt.Fprintf(w, `{"id":%q,"status":"processing","progress":10}`, jobID)
+			t.Error("paused video generation called the gateway")
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/videos/vid_job_1/content" {
+			if r.Header.Get("Authorization") != "Bearer "+key301Secret {
+				t.Error("video content did not use the original key")
+			}
+			w.Header().Set("Content-Type", "video/mp4")
+			_, _ = w.Write([]byte("video content"))
 			return
 		}
 		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/videos/") {
@@ -128,28 +132,39 @@ func TestSub2APIVideoTaskOriginalKeyPolling(t *testing.T) {
 	if _, err := service.ConfirmEnabledSub2APIKeys(context.Background(), user.ID, subToken, []int64{301, 302}, service.Sub2APIClientMeta{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.SaveSub2APIDefaults(user.ID, model.Sub2APIDefaults{
-		Video: model.Sub2APIDefaultItem{KeyID: 301, Model: "sora-2"},
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	// 1. 使用 Key 301 创建视频任务，验证持久化了 Sub2APIKeyID=301 与 UpstreamTaskID="vid_job_1"
+	// 新请求即使使用原先可提交视频任务的 Key，也不会调用上游或写入任务。
 	createReq := httptest.NewRequest(http.MethodPost, "/api/v1/videos", strings.NewReader(`{"model":"sora-2","prompt":"ocean waves"}`))
 	createReq.Header.Set("Content-Type", "application/json")
 	createReq.Header.Set(userModelChannelHeader, "sub2api-key:301")
-	createReq.Header.Set("X-Client-Video-Task-ID", "client_video_task_test1")
+	createReq.Header.Set("X-Client-Video-Task-ID", "client_video_task_paused")
 	createReq = createReq.WithContext(service.WithUser(createReq.Context(), model.PublicUser(user)))
 	createRec := httptest.NewRecorder()
 	AIVideos(createRec, createReq)
-	if createRec.Code != http.StatusOK {
-		t.Fatalf("AIVideos failed: status=%d body=%s", createRec.Code, createRec.Body.String())
+	if createRec.Code != http.StatusForbidden {
+		t.Fatalf("AIVideos returned %d: %s", createRec.Code, createRec.Body)
+	}
+	assertProtocolJSONValue(t, protocolJSON(t, createRec.Body.String()), `{"code":1,"data":null,"msg":"视频生成已暂停"}`)
+	var count int64
+	if err := db.Model(&model.VideoTask{}).Count(&count).Error; err != nil || count != 0 {
+		t.Fatalf("paused video generation wrote %d tasks: %v", count, err)
 	}
 
+	seedHistoricalTask := func(id, upstreamID string) model.VideoTask {
+		t.Helper()
+		task, err := service.CreateVideoTask(service.VideoTaskCreateInput{
+			ClientTaskID: id, UpstreamTaskID: upstreamID, UserID: user.ID, Model: "sora-2",
+			ChannelID: "sub2api-key:301", UserChannelID: "sub2api-key:301", Sub2APIKeyID: 301,
+			Source: "canvas", Status: "processing", Progress: 10,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return task
+	}
+	seedHistoricalTask("client_video_task_test1", "vid_job_1")
+
 	// 模拟进程重启后后台轮询器直接从数据库读取未完成任务（无浏览器在线、无 Sub2API 登录令牌），且用户已将默认视频 Key 改为 302
-	if _, err := service.SaveSub2APIDefaults(user.ID, model.Sub2APIDefaults{
-		Video: model.Sub2APIDefaultItem{KeyID: 302, Model: "sora-2"},
-	}); err != nil {
+	if err := db.Model(&model.UserSub2APIState{}).Where("user_id = ?", user.ID).Update("defaults_json", `{"video":{"keyId":302,"model":"sora-2"}}`).Error; err != nil {
 		t.Fatal(err)
 	}
 	dueTasks, err := repository.ListDueVideoTasks(10)
@@ -180,23 +195,34 @@ func TestSub2APIVideoTaskOriginalKeyPolling(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 3. 创建第二个任务（绑定 Key 301），测试上游 401 与画布停用原 Key 时均标记为凭据不可用且不切换至 Key 302
+	// 查询已完成任务并读取历史视频内容。
+	statusReq := httptest.NewRequest(http.MethodGet, "/api/v1/videos/"+persistedTask.ID, nil)
+	statusReq = statusReq.WithContext(service.WithUser(statusReq.Context(), model.PublicUser(user)))
+	statusRec := httptest.NewRecorder()
+	AIVideo(statusRec, statusReq, persistedTask.ID)
+	status := protocolRecord(t, protocolRecord(t, protocolJSON(t, statusRec.Body.String()))["data"])
+	if statusRec.Code != http.StatusOK || status["status"] != "completed" || status["video_url"] != pollVideoURL {
+		t.Fatalf("historical video status returned %d: %s", statusRec.Code, statusRec.Body)
+	}
+	if err := db.Model(&model.UserSub2APIKey{}).Where("user_id = ? AND key_id = ?", user.ID, 301).Update("models_json", `["gpt-image-2"]`).Error; err != nil {
+		t.Fatal(err)
+	}
+	contentReq := httptest.NewRequest(http.MethodGet, "/api/v1/videos/"+persistedTask.ID+"/content", nil)
+	contentReq.Header.Set(userModelChannelHeader, "sub2api-key:302")
+	contentReq = contentReq.WithContext(service.WithUser(contentReq.Context(), model.PublicUser(user)))
+	contentRec := httptest.NewRecorder()
+	AIVideoContent(contentRec, contentReq, persistedTask.ID)
+	if contentRec.Code != http.StatusOK || contentRec.Header().Get("Content-Type") != "video/mp4" || contentRec.Body.String() != "video content" {
+		t.Fatalf("historical video content returned %d: %s", contentRec.Code, contentRec.Body)
+	}
+
+	// 3. 第二个存量任务仍绑定 Key 301，上游拒绝或凭据停用时均不可切换至 Key 302。
 	mu.Lock()
 	pollVideoState = "processing"
 	pollVideoURL = ""
 	seenPollAuth = ""
 	mu.Unlock()
-	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/videos", strings.NewReader(`{"model":"sora-2","prompt":"clouds"}`))
-	req2.Header.Set("Content-Type", "application/json")
-	req2.Header.Set(userModelChannelHeader, "sub2api-key:301")
-	req2.Header.Set("X-Client-Video-Task-ID", "client_video_task_test2")
-	req2 = req2.WithContext(service.WithUser(req2.Context(), model.PublicUser(user)))
-	rec2 := httptest.NewRecorder()
-	AIVideos(rec2, req2)
-	task2, found, err := repository.GetVideoTask("client_video_task_test2")
-	if err != nil || !found {
-		t.Fatalf("task2 not found: %v", err)
-	}
+	task2 := seedHistoricalTask("client_video_task_test2", "vid_job_2")
 
 	// 3a. 上游网关返回 401 拒绝该 Key
 	mu.Lock()
@@ -218,5 +244,18 @@ func TestSub2APIVideoTaskOriginalKeyPolling(t *testing.T) {
 	updateDisabled, err := pollVideoTaskFromUpstream(context.Background(), task2)
 	if err != nil || updateDisabled.Status != "failed" || !strings.Contains(updateDisabled.Error, "凭据不可用") || seenPollAuth != "" {
 		t.Fatalf("expected disabled original key to fail immediately without calling gateway or switching to key 302: update=%+v seenAuth=%q err=%v", updateDisabled, seenPollAuth, err)
+	}
+
+	stopReq := httptest.NewRequest(http.MethodPost, "/api/v1/canvas/tasks/stop", strings.NewReader(`{"kind":"video","id":"vid_job_2"}`))
+	stopReq = stopReq.WithContext(service.WithUser(stopReq.Context(), model.PublicUser(user)))
+	stopRec := httptest.NewRecorder()
+	StopCanvasTask(stopRec, stopReq)
+	if stopRec.Code != http.StatusOK {
+		t.Fatalf("stop historical video returned %d: %s", stopRec.Code, stopRec.Body)
+	}
+	assertProtocolJSONValue(t, protocolJSON(t, stopRec.Body.String()), `{"code":0,"data":{"stopped":true},"msg":"ok"}`)
+	stopped, found, err := repository.GetVideoTask(task2.ID)
+	if err != nil || !found || stopped.Status != "cancelled" {
+		t.Fatalf("historical task was not cancelled: %+v, %v", stopped, err)
 	}
 }

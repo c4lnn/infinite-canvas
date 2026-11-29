@@ -23,8 +23,6 @@ func canvasTaskModel(kind string) (any, error) {
 		return &model.CanvasImageTask{}, nil
 	case "video":
 		return &model.VideoTask{}, nil
-	case "audio":
-		return &model.CanvasAudioTask{}, nil
 	}
 	return nil, errors.New("不支持的任务类型")
 }
@@ -67,6 +65,15 @@ func StopCanvasTask(userID, kind, id string, source string) (bool, error) {
 	task, err := canvasTaskModel(kind)
 	if err != nil {
 		return false, err
+	}
+	if kind == "video" && !strings.HasPrefix(id, "client_video_task_") {
+		stored, found, err := GetUserVideoTask(userID, id)
+		if err != nil {
+			return false, err
+		}
+		if found {
+			id = stored.ID
+		}
 	}
 	current := time.Now().UTC()
 	if kind == "video" && strings.HasPrefix(id, "client_video_task_") {

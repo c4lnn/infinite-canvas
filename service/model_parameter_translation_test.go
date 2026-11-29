@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/tigerowo/infinite-canvas/config"
 	"github.com/tigerowo/infinite-canvas/model"
 )
 
@@ -98,8 +99,8 @@ func TestParameterTranslationWireFormats(t *testing.T) {
 				} else if responseType == "text" {
 					_, _ = io.WriteString(w, "https://example.test/media")
 				} else {
-					w.Header().Set("Content-Type", "audio/wav")
-					_, _ = io.WriteString(w, "fixture audio")
+					w.Header().Set("Content-Type", "image/png")
+					_, _ = io.WriteString(w, "fixture image")
 				}
 			}))
 			defer upstream.Close()
@@ -111,12 +112,12 @@ func TestParameterTranslationWireFormats(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			response, err := translation.Send(context.Background(), "audio", false, "")
+			response, err := translation.Send(context.Background(), "image", false, "")
 			if err != nil || response.Status != "completed" {
 				t.Fatalf("response=%+v err=%v", response, err)
 			}
 			if responseType == "blob" || responseType == "arraybuffer" {
-				if string(response.Body) != "fixture audio" || response.ContentType != "audio/wav" {
+				if string(response.Body) != "fixture image" || response.ContentType != "image/png" {
 					t.Fatalf("binary=%+v", response)
 				}
 			} else if len(response.URLs) != 1 {
@@ -139,11 +140,11 @@ func TestParameterTranslationEmptyBinaryFails(t *testing.T) {
 	}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) }))
 	defer upstream.Close()
-	translation, err := NewParameterTranslation(model.ModelChannel{BaseURL: upstream.URL, ParameterTranslation: `{models:{sample:{POST:{url:"/audio",responseType:"blob"}}}}`}, "sample", nil)
+	translation, err := NewParameterTranslation(model.ModelChannel{BaseURL: upstream.URL, ParameterTranslation: `{models:{sample:{POST:{url:"/image",responseType:"blob"}}}}`}, "sample", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := translation.Send(context.Background(), "audio", false, ""); err == nil {
+	if _, err := translation.Send(context.Background(), "image", false, ""); err == nil {
 		t.Fatal("empty binary response was accepted")
 	}
 }
@@ -216,6 +217,68 @@ func TestParameterTranslationPollingAllTasks(t *testing.T) {
 	result, err := translation.Execute(context.Background(), "image", nil)
 	if err != nil || result.Status != "completed" || !reflect.DeepEqual(queries, []string{"a", "b"}) || len(result.URLs) != 2 {
 		t.Fatalf("result=%+v queries=%v err=%v", result, queries, err)
+	}
+}
+
+func TestParameterTranslationHistoricalPollUsesSub2APIGateway(t *testing.T) {
+	legacy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("historical poll reached legacy upstream: %s %s", r.Method, r.URL)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer legacy.Close()
+
+	const mediaURL = "https://cdn.example.invalid/result.mp4"
+	for _, tc := range []struct {
+		name         string
+		basePath     string
+		pollURL      string
+		wantPollPath string
+	}{
+		{"preserve gateway base path", "/v1", "/videos/{taskId}", "/gateway/v1/videos/job"},
+		{"rebase legacy host", "", "/videos/{taskId}", "/gateway/videos/job"},
+		{"reject legacy absolute URL", "", legacy.URL + "/videos/{taskId}", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != tc.wantPollPath || r.Header.Get("Authorization") != "Bearer original-key" {
+					t.Errorf("unexpected historical poll: %s %s, Authorization %q", r.Method, r.URL, r.Header.Get("Authorization"))
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"state":2,"url":"`+mediaURL+`"}`)
+			}))
+			defer gateway.Close()
+
+			previousBase := config.Cfg.Sub2APIGatewayBaseURL
+			config.Cfg.Sub2APIGatewayBaseURL = gateway.URL + "/gateway"
+			t.Cleanup(func() { config.Cfg.Sub2APIGatewayBaseURL = previousBase })
+			channel := model.ModelChannel{ID: "sub2api-key:301", BaseURL: config.Cfg.Sub2APIGatewayBaseURL, APIKey: "original-key"}
+			baseURL := legacy.URL
+			if tc.basePath != "" {
+				baseURL = channel.BaseURL + tc.basePath
+			}
+			snapshot, err := json.Marshal(parameterTranslationSnapshot{
+				BaseURL: baseURL,
+				TaskIDs: []string{"job"},
+				Source: `{
+					poll: { taskId: "id", GET: {url: "` + tc.pollURL + `"}, status: "state", success: [2] },
+					models: { sample: { POST: {url: "` + legacy.URL + `/generate"}, result: "url" } }
+				}`,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			task := model.VideoTask{Model: "sample", ParameterTranslationSnapshot: string(snapshot)}
+			update, err := PollParameterTranslationVideo(context.Background(), task, channel)
+			if tc.wantPollPath == "" {
+				if err != nil || update.Status != "failed" || !strings.Contains(update.Error, "目标地址不在允许的 Sub2API 网关范围内") {
+					t.Fatalf("expected off-gateway poll to fail, update=%+v err=%v", update, err)
+				}
+				return
+			}
+			if err != nil || update.Status != "completed" || update.VideoURL != mediaURL {
+				t.Fatalf("expected completed gateway poll with media URL, update=%+v err=%v", update, err)
+			}
+		})
 	}
 }
 

@@ -31,7 +31,6 @@ description: 当前后端主要数据表与字段说明
 - `video_generation_logs`
 - `image_generation_logs`
 - `canvas_image_tasks`
-- `canvas_audio_tasks`
 - `canvas_projects`
 - `user_configs`
 - `storage_objects`
@@ -85,8 +84,9 @@ description: 当前后端主要数据表与字段说明
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `user_id` | string | 用户 ID，主键 |
-| `sync_revision` | int64 | 单调递增同步修订号，用于丢弃乱序返回的旧并发同步结果 |
-| `defaults_json` | text | `image`、`video`、`text`、`audio` 四类能力的默认 `{ keyId, model, reselectRequired, invalidReason }` JSON |
+| `sync_revision` | int64 | 单调递增同步修订号，用于丢弃并发启用/刷新乱序返回的旧结果 |
+| `list_revision` | int64 | 单调递增 Key 列表修订号，用于丢弃拉取上游列表阶段乱序返回的旧结果 |
+| `defaults_json` | text | `image`、`video`、`text` 三类能力的默认 `{ keyId, model, reselectRequired, invalidReason }` JSON |
 | `created_at` | string | 创建时间 |
 | `updated_at` | string | 更新时间 |
 
@@ -165,7 +165,7 @@ S3/R2 与 WebDAV 共用的媒体文件索引表，不保存画布、素材列表
 
 ### video_tasks
 
-视频生成任务表。后端创建视频任务后写入该表，后台轮询器每 5 秒统一查询未完成任务并更新进度、完成地址或失败详情；前端刷新、切换页面或关闭浏览器不会影响后端继续轮询。
+已提交的视频任务存储在此表中。当前暂停创建新视频任务。后台轮询器每 5 秒查询未完成任务并更新进度、结果地址或失败详情，已提交任务仍支持查询、读取结果和停止。
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
@@ -262,36 +262,9 @@ S3/R2 与 WebDAV 共用的媒体文件索引表，不保存画布、素材列表
 
 索引：`idx_canvas_image_tasks_user_source_node (user_id, source, source_id, node_id)`
 
-### canvas_audio_tasks
-
-画布音频生成任务表。只用于画布节点生成恢复，不影响原 `/audio/speech` 接口。
-
-| 字段 | 类型 | 说明 |
-| --- | --- | --- |
-| `id` | string | 主键，本地任务 ID |
-| `user_id` | string | 用户 ID |
-| `source` | string | 固定为 `canvas` |
-| `source_id` | string | 画布来源 ID |
-| `node_id` | string | 画布节点 ID |
-| `model` | string | 模型名称 |
-| `channel_id` | string | 模型渠道 ID |
-| `status` | string | 状态：`queued`、`processing`、`completed`、`failed` |
-| `progress` | number | 生成进度 |
-| `prompt` | text | 提示词 |
-| `audio_url` | text | 完成后音频 URL |
-| `storage_key` | string | 存储对象 key |
-| `error` | text | 失败摘要 |
-| `error_detail` | text | 失败详情 |
-| `created_at` | string | 创建时间 |
-| `updated_at` | string | 更新时间 |
-| `started_at` | string | 开始时间 |
-| `completed_at` | string | 完成时间 |
-
-索引：`idx_canvas_audio_tasks_user_source_node (user_id, source, source_id, node_id)`
-
 ### canvas_projects
 
-画布项目表。一条画布项目对应一行，完整项目 JSON 保存在 `project_data`，包含节点、连线、聊天会话、画布设置和视口；不拆节点表。
+画布项目表。一条画布项目对应一行，完整项目 JSON 保存在 `project_data`，包含节点、连线、画布设置和视口；不拆节点表，读写时自动剔除已移除的旧 Agent 字段。
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |

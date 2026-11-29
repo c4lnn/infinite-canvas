@@ -10,8 +10,6 @@ import { saveAs } from "file-saver";
 
 import { AssetPickerModal, type InsertAssetPayload } from "@/app/(user)/canvas/components/asset-picker-modal";
 import { ModelPicker } from "@/components/model-picker";
-import { useAutoDLWorkflow } from "@/hooks/use-autodl-workflow";
-import { getAutoDLCapabilities, isAutoDLConfig, normalizeAutoDLDuration } from "@/lib/autodl";
 import { KlingV26WorkbenchPanel } from "@/app/(user)/video/components/kling-v26-workbench-panel";
 import { PromptSelectDialog } from "@/components/prompts/prompt-select-dialog";
 import { VideoSettingsPanel, isKIEKlingV3Config, kieKlingOmniVariant, normalizeVideoResolutionValue, normalizeVideoSizeValue, videoResolutionOptions, videoSizeForResolution, videoSizeOptions } from "@/components/video-settings-panel";
@@ -24,7 +22,6 @@ import { deleteStoredMedia, downloadRemoteMedia, resolveMediaUrl, uploadMediaFil
 import { deleteStoredImages, resolveImageUrl, uploadImage } from "@/services/image-storage";
 import { deleteVideoGenerationLogs, fetchVideoGenerationLogs, saveVideoGenerationLogs } from "@/services/api/generation-logs";
 import { createVideoGenerationTask, deleteVideoGenerationTask, listVideoGenerationTasks, pollVideoGenerationTaskStatus, VIDEO_POLL_INTERVAL_MS, VideoRequestError, type VideoResponse } from "@/services/api/video";
-import { RetryableRequestError } from "@/services/api/channel-parameter-translation";
 import { stopCanvasTask } from "@/services/api/canvas-tasks";
 import { useAssetStore } from "@/stores/use-asset-store";
 import { channelProtocolForConfig, normalizeLocalChannels, useConfigStore, useEffectiveConfig, type AiConfig, type VideoElementItem, type VideoElementReference } from "@/stores/use-config-store";
@@ -160,10 +157,7 @@ export default function VideoPage() {
 
     const model = effectiveConfig.videoModel || effectiveConfig.model;
     const referenceLimits = channelProtocolForConfig({ ...videoConfig, model, videoModel: model }) === "ark" && (modelKey(model).includes("seedance-2-5") || modelKey(model).includes("seedance2-5")) ? ARK_SEEDANCE_REFERENCE_LIMITS : SEEDANCE_REFERENCE_LIMITS;
-    const autodl = isAutoDLConfig(videoConfig, model);
-    const { data: autodlWorkflow, error: autodlError } = useAutoDLWorkflow(videoConfig, model);
-    const autodlCapabilities = getAutoDLCapabilities(autodlWorkflow);
-    const canGenerate = Boolean(prompt.trim()) || (autodl && autodlCapabilities?.promptRequired === false);
+    const canGenerate = Boolean(prompt.trim());
     const pendingCount = results.filter((item) => item.status === "pending").length;
     const klingWorkbench = resolveKlingWorkbenchConfig(videoConfig, model);
     const klingWorkbenchVariant = klingWorkbench?.variant || "";
@@ -175,11 +169,6 @@ export default function VideoPage() {
     const videoReferenceLimit = klingAcceptsVideoReferences ? 1 : referenceLimits.videos;
     const hasPendingLogs = logs.some((log) => (log.status === "生成中" || (log.status === "停止中" && !log.error)) && log.task && !log.video);
     const hasPendingTasks = hasPendingLogs || pendingCount > 0 || results.some((item) => item.status === "stopping" && !item.error);
-    const usesBackendVideoTasks = (value: AiConfig) => value.channelMode === "remote" || (value.channelMode === "local" && Boolean(token));
-
-    useEffect(() => {
-        if (autodl && autodlError) message.error(autodlError.message);
-    }, [autodl, autodlError, message]);
 
     const restorePendingLogResults = (sourceLogs: GenerationLog[]) => {
         const pendingLogs = sourceLogs.filter((log) => (log.status === "生成中" || log.status === "停止中") && log.task && !log.video);
@@ -196,8 +185,7 @@ export default function VideoPage() {
             if (isLocalClientVideoLog(log) && videoTaskRunsRef.current.get(log.id)?.submission) return;
             const resumeConfig = buildResumeVideoConfig(effectiveConfigRef.current, log);
             const taskId = videoLogTaskId(log);
-            if (!taskId || !isAiConfigReady(resumeConfig, log.model)) return;
-            if (isLocalClientVideoLog(log) && !usesBackendVideoTasks(resumeConfig)) return;
+            if (!taskId || !token) return;
             const run: VideoTaskRun = videoTaskRunsRef.current.get(log.id) || { id: log.task!.id, controller: new AbortController(), backend: log.taskBackend };
             videoTaskRunsRef.current.set(log.id, run);
             if (!run.controller.signal.aborted) run.poll = pollPendingLogOnce(log, resumeConfig, { ...context, signal: AbortSignal.any([context.signal, run.controller.signal]) });
@@ -375,7 +363,7 @@ export default function VideoPage() {
                 const audio = await uploadMediaFile(file, "audio-reference");
                 return { id: nanoid(), name: file.name, type: audio.mimeType, url: audio.url, storageKey: audio.storageKey, durationMs: audio.durationMs };
             }));
-            const nextAudioReferences = autodl ? uploadedAudioReferences : filterAudioReferencesByDuration(audioReferences, uploadedAudioReferences, referenceLimits, message.warning);
+            const nextAudioReferences = filterAudioReferencesByDuration(audioReferences, uploadedAudioReferences, referenceLimits, message.warning);
             setReferences((value) => [...value, ...nextReferences].slice(0, referenceImageLimit));
             setVideoReferences((value) => [...value, ...nextVideoReferences].slice(0, videoReferenceLimit));
             setAudioReferences((value) => [...value, ...nextAudioReferences].slice(0, referenceLimits.audios));
@@ -525,7 +513,7 @@ export default function VideoPage() {
                 const audio = await uploadMediaFile(blob, "audio-reference");
                 return { id: nanoid(), name: `clipboard-audio-${index + 1}.mp3`, type: audio.mimeType, url: audio.url, storageKey: audio.storageKey, durationMs: audio.durationMs };
             }));
-            const nextAudioReferences = autodl ? uploadedAudioReferences : filterAudioReferencesByDuration(audioReferences, uploadedAudioReferences, referenceLimits, message.warning);
+            const nextAudioReferences = filterAudioReferencesByDuration(audioReferences, uploadedAudioReferences, referenceLimits, message.warning);
             setAudioReferences((value) => [...value, ...nextAudioReferences].slice(0, referenceLimits.audios));
             message.success(`已读取 ${nextAudioReferences.length} 个参考音频`);
         } catch {
@@ -593,7 +581,7 @@ export default function VideoPage() {
         const omni = kieKlingOmniVariant(configValue, modelValue);
         const acceptsVideoReferences = omni === "reference-to-video" || omni === "transformation";
         const supportsElements = omni !== "transformation";
-        if (!text && !isAutoDLConfig(configValue, modelValue)) {
+        if (!text) {
             message.error("请输入视频提示词");
             return null;
         }
@@ -635,7 +623,7 @@ export default function VideoPage() {
                 return null;
             }
         }
-        if (!kling && !isAutoDLConfig(configValue, modelValue) && !isMiniMaxH3Config(configValue, modelValue) && !isAgnesVideoV25Model(modelValue)) {
+        if (!kling && !isMiniMaxH3Config(configValue, modelValue) && !isAgnesVideoV25Model(modelValue)) {
             const limits = channelProtocolForConfig({ ...configValue, model: modelValue, videoModel: modelValue }) === "ark" && (modelKey(modelValue).includes("seedance-2-5") || modelKey(modelValue).includes("seedance2-5")) ? ARK_SEEDANCE_REFERENCE_LIMITS : SEEDANCE_REFERENCE_LIMITS;
             const videoReferenceError = seedanceVideoReferenceError(videoReferenceItems, limits);
             if (videoReferenceError) {
@@ -657,7 +645,7 @@ export default function VideoPage() {
         const pendingLogs = Array.from({ length: snapshot.taskCount }, (): GenerationLog => {
             const clientTaskId = `client_video_task_${nanoid()}`;
             const task: VideoResponse = { id: clientTaskId, task_id: clientTaskId, model: snapshot.model, status: "queued", progress: 0, created_at: Date.now(), size: snapshot.config.size, seconds: snapshot.config.videoSeconds };
-            return { ...buildLog({ prompt: snapshot.text, model: snapshot.model, config: snapshot.config, references: snapshot.references, firstFrame: snapshot.firstFrame, lastFrame: snapshot.lastFrame, videoReferences: snapshot.videoReferences, audioReferences: snapshot.audioReferences, durationMs: 0, status: "生成中", task, taskCount: snapshot.taskCount, lastPolledAt: Date.now() }), taskBackend: usesBackendVideoTasks(snapshot.config) ? "account" : undefined };
+            return { ...buildLog({ prompt: snapshot.text, model: snapshot.model, config: snapshot.config, references: snapshot.references, firstFrame: snapshot.firstFrame, lastFrame: snapshot.lastFrame, videoReferences: snapshot.videoReferences, audioReferences: snapshot.audioReferences, durationMs: 0, status: "生成中", task, taskCount: snapshot.taskCount, lastPolledAt: Date.now() }), taskBackend: "account" };
         });
         try {
             await Promise.all(pendingLogs.map((log) => logStore.setItem(log.id, serializeLog(log))));
@@ -736,7 +724,7 @@ export default function VideoPage() {
         try {
             let nextLog: GenerationLog;
             try {
-                if (run.backend) {
+                if (run.backend || !isLocalClientVideoTask(log.task)) {
                     const result = await stopCanvasTask("video", run.id, "video-workbench");
                     if (!result.stopped) {
                         await Promise.allSettled([savingStop, run.poll]);
@@ -779,7 +767,7 @@ export default function VideoPage() {
 
     const retryResult = (result: GenerationResult) => {
         const log = logsRef.current.find((item) => item.id === result.taskLogId);
-        if (log && parseBackendVideoRequest(log.task?.request_body, log.task).sourceDraftId) {
+        if (log && parseBackendVideoRequest(log.task?.request_body).sourceDraftId) {
             setResults((value) => value.filter((item) => item.id !== result.id));
             return retryGenerationLog(log);
         }
@@ -918,7 +906,7 @@ export default function VideoPage() {
                 return;
             }
             const picked = [{ id: nanoid(), name: payload.title, type: payload.mimeType || "audio/mpeg", url: payload.url, storageKey: payload.storageKey, durationMs: payload.durationMs }];
-            const next = autodl ? picked : filterAudioReferencesByDuration(audioReferences, picked, referenceLimits, message.warning);
+            const next = filterAudioReferencesByDuration(audioReferences, picked, referenceLimits, message.warning);
             setAudioReferences((value) => [...value, ...next].slice(0, referenceLimits.audios));
         };
 
@@ -992,9 +980,8 @@ export default function VideoPage() {
     };
 
     const deleteBackendVideoTasks = async (items: GenerationLog[]) => {
-        const config = effectiveConfigRef.current;
-        if (!token || !usesBackendVideoTasks(config)) return;
-        await Promise.all(items.filter((item) => item.task && (item.taskBackend === "account" || !isLocalClientVideoTask(item.task))).map((item) => deleteVideoGenerationTask(config, item.task).catch(() => undefined)));
+        if (!token) return;
+        await Promise.all(items.filter((item) => item.task && (item.taskBackend === "account" || !isLocalClientVideoTask(item.task))).map((item) => deleteVideoGenerationTask(item.task).catch(() => undefined)));
     };
 
     const deleteAccountVideoLogs = async (items: GenerationLog[]) => {
@@ -1012,9 +999,9 @@ export default function VideoPage() {
 
     const syncBackendVideoTasks = async (baseLogs?: GenerationLog[]) => {
         const config = effectiveConfigRef.current;
-        if (!token || !usesBackendVideoTasks(config)) return baseLogs || logsRef.current;
+        if (!token) return baseLogs || logsRef.current;
         try {
-            const tasks = await listVideoGenerationTasks(config);
+            const tasks = await listVideoGenerationTasks();
             const recoverableTasks = tasks.filter(isRecoverableBackendVideoTask);
             if (!recoverableTasks.length) return baseLogs || logsRef.current;
             const currentLogs = baseLogs || (await readStoredLogs());
@@ -1074,7 +1061,7 @@ export default function VideoPage() {
         pollingLogIdsRef.current.add(log.id);
         const startedAt = log.createdAt || Date.now();
         try {
-            const task = await pollVideoGenerationTaskStatus(resumeConfig, log.task!, context.signal);
+            const task = await pollVideoGenerationTaskStatus(resumeConfig, { ...log.task!, channelId: resumeConfig.videoChannelId }, context.signal);
             if (!active()) return;
             const durationMs = Date.now() - startedAt;
             task.request_body ||= log.task?.request_body;
@@ -1152,7 +1139,7 @@ export default function VideoPage() {
         updateConfig("videoCharacterOrientation", normalizeCharacterOrientation(log.config.videoCharacterOrientation));
     };
 
-    const retryGenerationLog = (log: GenerationLog, draftTaskId = parseBackendVideoRequest(log.task?.request_body, log.task).sourceDraftId) => {
+    const retryGenerationLog = (log: GenerationLog, draftTaskId = parseBackendVideoRequest(log.task?.request_body).sourceDraftId) => {
         if (draftTaskId) {
             const config = { ...videoConfig, ...normalizeLogConfig(log), model: log.model, videoModel: log.model, videoMode: "normal", vquality: "1080p" };
             void submitGenerationSnapshot({ text: log.prompt, model: log.model, config, references: [], videoReferences: [], audioReferences: [], taskCount: 1 }, draftTaskId);
@@ -1495,8 +1482,6 @@ function WorkbenchPanel({
 }) {
     const frameReferencesEnabled = supportsVideoFrameReferences(model, channelProtocolForConfig({ ...config, model }));
     const referenceLimits = channelProtocolForConfig({ ...config, model, videoModel: model }) === "ark" && (modelKey(model).includes("seedance-2-5") || modelKey(model).includes("seedance2-5")) ? ARK_SEEDANCE_REFERENCE_LIMITS : SEEDANCE_REFERENCE_LIMITS;
-    const autodl = isAutoDLConfig(config, model);
-    const { data: autodlWorkflow } = useAutoDLWorkflow(config, model);
     const cogVideoX3 = isCogVideoX3Model(model);
     const audioGenerationEnabled = supportsVideoAudioGeneration(model);
     const generateAudio = boolConfig(config.videoGenerateAudio, false);
@@ -1564,7 +1549,7 @@ function WorkbenchPanel({
                                 <>
                                     <QuickSelect label="清晰度" value={normalizeVideoResolutionValue(config.vquality)} options={isSeedanceVideoConfig(config) ? videoResolutionOptions.slice(0, 3) : videoResolutionOptions} onChange={(value) => { updateConfig("vquality", value); updateConfig("size", videoSizeForResolution(value, config.size)); }} />
                                     <QuickSelect label="尺寸" value={videoSizeForResolution(config.vquality, config.size)} options={videoSizeOptions(config.vquality)} onChange={(value) => updateConfig("size", value)} />
-                                    {cogVideoX3 ? <QuickSelect label="秒数" value={normalizeCogVideoX3Duration(config.videoSeconds)} options={cogVideoX3DurationOptions} onChange={(value) => updateConfig("videoSeconds", value)} /> : <QuickNumber label="秒数" value={autodl ? config.videoSeconds ?? "" : normalizeVideoSeconds(config.videoSeconds)} min={1} max={30} onChange={(value) => updateConfig("videoSeconds", value)} clampOnChange={!autodl} normalizeOnBlur={autodl ? (value) => normalizeAutoDLDuration(value, autodlWorkflow) : undefined} />}
+                                    {cogVideoX3 ? <QuickSelect label="秒数" value={normalizeCogVideoX3Duration(config.videoSeconds)} options={cogVideoX3DurationOptions} onChange={(value) => updateConfig("videoSeconds", value)} /> : <QuickNumber label="秒数" value={normalizeVideoSeconds(config.videoSeconds)} min={1} max={30} onChange={(value) => updateConfig("videoSeconds", value)} />}
                                     {audioGenerationEnabled ? <QuickSwitch label="生成音频" checked={generateAudio} onChange={(checked) => updateConfig("videoGenerateAudio", String(checked))} /> : null}
                                     {motionControl ? <QuickSelect label="角色朝向参考" value={normalizeCharacterOrientation(config.videoCharacterOrientation)} options={characterOrientationOptions} onChange={(value) => updateConfig("videoCharacterOrientation", value)} /> : null}
                                 </>
@@ -1849,11 +1834,11 @@ function QuickSelect({ label, value, options, onChange }: { label: string; value
     );
 }
 
-function QuickNumber({ label, value, min, max, onChange, clampOnChange = true, normalizeOnBlur }: { label: string; value: string; min: number; max: number; onChange: (value: string) => void; clampOnChange?: boolean; normalizeOnBlur?: (value: string) => string }) {
+function QuickNumber({ label, value, min, max, onChange, clampOnChange = true }: { label: string; value: string; min: number; max: number; onChange: (value: string) => void; clampOnChange?: boolean }) {
     return (
         <label className="grid gap-1 text-xs text-stone-500 dark:text-stone-400">
             {label}
-            <input className="h-11 min-w-0 rounded-xl border border-stone-200 bg-background px-3 text-sm text-stone-900 outline-none dark:border-stone-800 dark:text-stone-100" type="number" min={min} max={max} value={value} onChange={(event) => onChange(clampOnChange ? clampQuickNumberValue(event.target.value, min, max) : event.target.value)} onBlur={(event) => onChange(normalizeOnBlur ? normalizeOnBlur(event.target.value) : clampQuickNumberValue(event.target.value, min, max))} onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }} />
+            <input className="h-11 min-w-0 rounded-xl border border-stone-200 bg-background px-3 text-sm text-stone-900 outline-none dark:border-stone-800 dark:text-stone-100" type="number" min={min} max={max} value={value} onChange={(event) => onChange(clampOnChange ? clampQuickNumberValue(event.target.value, min, max) : event.target.value)} onBlur={(event) => onChange(clampQuickNumberValue(event.target.value, min, max))} onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }} />
         </label>
     );
 }
@@ -1978,7 +1963,7 @@ function ResultsPanel({
                     {visibleResults.map((result, index) => (result.status === "success" && result.video ? <ResultVideoCard key={result.id} result={result} video={result.video} index={index} syncing={syncingVideoIds.includes(result.video.id)} onCopyPrompt={onCopyPrompt} onDownload={onDownload} onSync={(video) => onSyncResult(result.id, video, index)} onSaveAsset={onSaveAsset} /> : result.status === "failed" ? <FailedVideoCard key={result.id} result={result} error={result.error || "生成失败"} onCopyPrompt={onCopyPrompt} onPreview={() => onPreviewResult(result)} onRetry={() => onRetryResult(result)} /> : <PendingVideoCard key={result.id} result={result} now={now} onCopyPrompt={onCopyPrompt} onStop={() => onStopResult(result)} onRetry={() => onRetryResult(result)} onDelete={() => { const log = logs.find((item) => item.id === (result.taskLogId || result.id)); if (log) onDeleteLog(log); }} />))}
                     {visibleLogs.map((log, index) => {
                         const model = modelKey(log.model);
-                        const draftTaskId = log.task?.draft_task_id || log.task?.translationSnapshot?.taskIds[0] || (log.task?.parameter_translation ? "" : log.task?.task_id || log.task?.id);
+                        const draftTaskId = log.task?.draft_task_id || (log.task?.parameter_translation ? "" : log.task?.task_id || log.task?.id);
                         return (
                         <HistoryLogCard key={log.id} log={log} index={index} selected={selectedLogIds.includes(log.id)} active={activeLogId === log.id} syncing={Boolean(log.video && syncingVideoIds.includes(log.video.id))} onSelectedChange={(checked) => onSelectedLogIdsChange(checked ? [...selectedLogIds, log.id] : selectedLogIds.filter((id) => id !== log.id))} onDelete={() => onDeleteLog(log)} onPreview={() => onPreviewLog(log)} onRetry={() => onRetryLog(log)} onCopyPrompt={onCopyPrompt} onDownload={onDownload} onSync={(video) => onSyncLog(log, video, index)} onSaveAsset={onSaveAsset}
                             draftAction={(model.includes("seedance-2-5") || model.includes("seedance2-5") || model.includes("sd2-5")) && log.status === "成功" && log.video && log.task?.draft && draftTaskId && !isClientVideoTaskId(draftTaskId) ? (
@@ -2447,9 +2432,9 @@ function mergeBackendTaskIntoLog(existing: GenerationLog | undefined, incoming: 
     return { ...base, status: "生成中", error: undefined, errorDetail: undefined };
 }
 
-function parseBackendVideoRequest(value?: string, task?: VideoResponse) {
+function parseBackendVideoRequest(value?: string) {
     const parsed = parseJsonRecord(value);
-    const variables = parseRecord(parseRecord(parsed._parameterTranslation)?.variables) || task?.translationSnapshot?.input.variables;
+    const variables = parseRecord(parseRecord(parsed._parameterTranslation)?.variables);
     const draftContent = Array.isArray(parsed.content) ? parsed.content.map(parseRecord).find((item) => item?.type === "draft_task") : undefined;
     const fields = variables ? { ...variables, resolution_name: variables.resolution, negative_prompt: variables.negativePrompt } : parseRecord(parsed.fields);
     const pick = (...keys: string[]) => {
@@ -2539,7 +2524,6 @@ function hasBackendVideoTaskBinding(task?: VideoResponse | null) {
         task.video_url ||
         task.url ||
         task.parameter_translation ||
-        task.translationSnapshot ||
         record.response_body ||
         record.responseBody ||
         record.last_response ||
@@ -2689,7 +2673,6 @@ function isFailedVideoTask(task: VideoResponse) {
 }
 
 function isTransientVideoPollError(error: unknown) {
-    if (error instanceof RetryableRequestError && error.retryable) return true;
     if (!axios.isAxiosError(error)) return false;
     const status = error.response?.status;
     return !error.response || status === 408 || status === 429 || Boolean(status && status >= 500);
@@ -2785,7 +2768,7 @@ async function normalizeLog(log: Partial<GenerationLog>): Promise<GenerationLog>
     let task = log.task;
     const model = modelKey(log.model || config.videoModel);
     if (task && task.draft === undefined && (model.includes("seedance-2-5") || model.includes("seedance2-5") || model.includes("sd2-5"))) {
-        const request = parseBackendVideoRequest(task.request_body, task);
+        const request = parseBackendVideoRequest(task.request_body);
         task = { ...task, draft: request.draft && !request.sourceDraftId };
     }
     return {
@@ -2944,7 +2927,6 @@ function buildLog({ prompt, model, config, references, firstFrame, lastFrame, vi
 function buildVideoConfig(config: AiConfig, model: string): AiConfig {
     const videoChannelId = resolveVideoChannelId(config, model, config.videoChannelId, config.activeChannelId);
     config = { ...config, videoChannelId: videoChannelId || config.videoChannelId, activeChannelId: videoChannelId || config.activeChannelId };
-    if (isAutoDLConfig(config, model)) return { ...config, model, videoModel: model, activeChannelId: config.videoChannelId || config.activeChannelId };
     const seedance = isSeedanceVideoConfig({ ...config, model });
     const cogVideoX3 = isCogVideoX3Model(model);
     const klingV26 = isAPIMartKlingV26Config(config, model);
@@ -3173,7 +3155,8 @@ function normalizeVideoCount(value: string | number) {
 }
 
 function buildResumeVideoConfig(config: AiConfig, log: GenerationLog): AiConfig {
-    return buildVideoConfig({ ...config, ...log.config, model: log.model, videoModel: log.model }, log.model);
+    const taskChannel = videoTaskChannelId(log.task) || log.config.videoChannelId || log.config.activeChannelId;
+    return { ...config, model: log.model, videoModel: log.model, channelMode: "local", activeChannelId: taskChannel, videoChannelId: taskChannel };
 }
 
 function videoLogTaskId(log: GenerationLog) {

@@ -17,6 +17,17 @@ type adminBatchDeleteRequest struct {
 	IDs []string `json:"ids"`
 }
 
+func AdminCheckVersion(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	release, err := service.CheckAppRelease(r.Context())
+	if err != nil {
+		log.Printf("check app release: %v", err)
+		FailWithStatus(w, http.StatusBadGateway, "获取最新版本信息失败")
+		return
+	}
+	OK(w, release)
+}
+
 func AdminPromptCategories(w http.ResponseWriter, r *http.Request) {
 	OK(w, service.ListPromptCategories())
 }

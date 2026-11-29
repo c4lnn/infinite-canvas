@@ -12,8 +12,8 @@ import {
 function configFor(model: string, protocol: ModelChannelProtocol = "openai", name = "custom"): AiConfig {
     return {
         ...defaultConfig,
-        channelMode: "local", model, videoModel: model, imageModel: "", audioModel: "", textModel: "",
-        activeChannelId: "chosen", videoChannelId: "chosen", imageChannelId: "", audioChannelId: "", textChannelId: "",
+        channelMode: "local", model, videoModel: model, imageModel: "", textModel: "",
+        activeChannelId: "chosen", videoChannelId: "chosen", imageChannelId: "", textChannelId: "",
         models: [model], publicChannels: [],
         localChannels: [{ id: "chosen", protocol, name, baseUrl: "https://proxy.example", apiKey: "local-key", models: [model] }],
     };

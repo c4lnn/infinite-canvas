@@ -76,9 +76,8 @@ DATABASE_DSN=/app/data/infinite-canvas.db
 
 ## 版本更新检查
 
-前端会读取本仓库 `main` 分支的 `VERSION` 和 `CHANGELOG.md` 来检查新版本：
+- 普通用户在顶栏看到当前部署版本。管理员可点击版本号打开更新日志弹窗，然后点击「检查更新」。加载页面和打开弹窗只使用内置内容或本次会话的上次结果。
+- 画布后端对 `GET /api/admin/version-check` 校验管理员权限，再读取 `c4lnn/infinite-canvas` 仓库 `main` 分支的 `VERSION` 和 `CHANGELOG.md`。部署环境需允许后端访问 `raw.githubusercontent.com`。
+- 检查更新只显示版本和日志。使用发布镜像的部署者可执行 `docker compose pull`，然后执行 `docker compose up -d`。从源码部署时，更新源码后按本文的本地构建方式重新启动。
 
-- `https://raw.githubusercontent.com/c4lnn/infinite-canvas/main/VERSION`
-- `https://raw.githubusercontent.com/c4lnn/infinite-canvas/main/CHANGELOG.md`
-
-因此发版时必须先把这两个文件推送到 `main`，再打 `v*` tag。否则 tag 触发构建出的镜像内置版本与远端不一致。`CHANGELOG.md` 的格式不能改，前端按固定格式解析。
+发版时先将 `VERSION` 和 `CHANGELOG.md` 推送到 `main`，再推送触发镜像构建的 `v*` tag。更新日志需保持现有格式，并包含对应版本的条目。

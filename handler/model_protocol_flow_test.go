@@ -7,8 +7,8 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
-	"io"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -65,12 +65,17 @@ func TestModelProtocolChannelFlow(t *testing.T) {
 	tests := []struct {
 		name, protocol, modelName, endpoint, body, path, wantBody, payload, pollPath, pollPayload, wantResponse, message string
 	}{
-		{name: "Gemini nonstream", protocol: "gemini", modelName: "gemini-text", endpoint: "/chat/completions", body: `{"model":"gemini-text","stream":false,"contents":[]}`, path: "/v1beta/models/gemini-text:generateContent", wantBody: `{"contents":[]}`, payload: `{"candidates":[]}`},
-		{name: "Gemini stream", protocol: "gemini", modelName: "gemini-text", endpoint: "/chat/completions", body: `{"model":"gemini-text","stream":true,"contents":[]}`, path: "/v1beta/models/gemini-text:streamGenerateContent?alt=sse", wantBody: `{"contents":[]}`, payload: `{"candidates":[]}`},
+		{name: "Gemini image nonstream", protocol: "gemini", modelName: "gemini-2.5-flash-image", endpoint: "/chat/completions", body: `{"model":"gemini-2.5-flash-image","stream":false,"contents":[],"generationConfig":{"responseModalities":["TEXT","IMAGE"]}}`, path: "/v1beta/models/gemini-2.5-flash-image:generateContent", wantBody: `{"contents":[],"generationConfig":{"responseModalities":["TEXT","IMAGE"]}}`, payload: `{"candidates":[]}`},
+		{name: "Gemini image stream", protocol: "gemini", modelName: "gemini-2.5-flash-image", endpoint: "/chat/completions", body: `{"model":"gemini-2.5-flash-image","stream":true,"contents":[]}`, path: "/v1beta/models/gemini-2.5-flash-image:streamGenerateContent?alt=sse", wantBody: `{"contents":[]}`, payload: `{"candidates":[]}`},
 		{name: "Grok video create", protocol: "grok2api", modelName: "grok-imagine-video", endpoint: "/videos", body: `{"model":"grok-imagine-video","prompt":"scene"}`, path: "/v1/videos/generations", payload: `{"id":"upstream-job","status":"processing"}`},
 		{name: "CogVideoX3 create", modelName: "cogvideox-3", endpoint: "/videos", body: `{"model":"cogvideox-3","prompt":"scene"}`, path: "/v1/videos/generations", payload: `{"id":"upstream-job","status":"processing"}`},
 		{name: "Gemini video error response", protocol: "gemini", modelName: "veo", endpoint: "/videos", body: `{"model":"veo","contents":[]}`, path: "/v1beta/models/veo:predictLongRunning", wantBody: `{"contents":[]}`, payload: `{"name":"operations/job"}`, message: `{"message":""}`},
-		{name: "OpenAI chat", protocol: "openai", endpoint: "/chat/completions", body: `{"model":"future-model","messages":[]}`, path: "/v1/chat/completions", payload: `{"choices":[]}`},
+		{name: "OpenAI chat image modalities", protocol: "openai", modelName: "future-model", endpoint: "/chat/completions", body: `{"model":"future-model","messages":[],"modalities":["image","text"]}`, path: "/v1/chat/completions", payload: `{"choices":[]}`},
+		{name: "OpenAI responses image tool", protocol: "openai", modelName: "future-model", endpoint: "/responses", body: `{"model":"future-model","input":[],"tools":[{"type":"image_generation","action":"edit"}],"tool_choice":"required"}`, path: "/v1/responses", payload: `{"output":[]}`},
+		{name: "OpenAI responses image model", protocol: "openai", modelName: "gpt-image-2", endpoint: "/responses", body: `{"model":"gpt-image-2","input":"scene"}`, path: "/v1/responses", payload: `{"output":[]}`},
+		{name: "OpenAI dedicated image generation", protocol: "openai", modelName: "future-model", endpoint: "/images/generations", body: `{"model":"future-model","prompt":"scene"}`, path: "/v1/images/generations", payload: `{"data":[]}`},
+		{name: "OpenAI dedicated image editing", protocol: "openai", modelName: "future-model", endpoint: "/images/edits", body: `{"model":"future-model","prompt":"edit"}`, path: "/v1/images/edits", payload: `{"data":[]}`},
+		{name: "Gemini dedicated image editing", protocol: "gemini", modelName: "custom-gemini-alias", endpoint: "/images/edits", body: `{"model":"custom-gemini-alias","contents":[],"generationConfig":{"responseModalities":["TEXT","IMAGE"]}}`, path: "/v1beta/models/custom-gemini-alias:generateContent", wantBody: `{"contents":[],"generationConfig":{"responseModalities":["TEXT","IMAGE"]}}`, payload: `{"candidates":[]}`},
 		{name: "OpenAI video", protocol: "openai", endpoint: "/videos", body: `{"model":"future-model","prompt":"scene"}`, path: "/v1/videos", payload: `{"id":"upstream-job","status":"processing"}`},
 	}
 	platforms := map[string]string{"openai": "openai", "gemini": "gemini", "grok2api": "grok"}
@@ -123,14 +128,14 @@ func TestModelProtocolChannelFlow(t *testing.T) {
 			switch test.endpoint {
 			case "/chat/completions":
 				AIChatCompletions(writer, request)
-			case "/audio/speech":
-				AIAudioSpeech(writer, request)
+			case "/responses":
+				AIResponses(writer, request)
 			case "/images/generations":
 				AIImagesGenerations(writer, request)
 			case "/images/edits":
 				AIImagesEdits(writer, request)
 			case "/videos":
-				AIVideos(writer, request)
+				proxyAIVideoTaskRequest(writer, request)
 			default:
 				t.Fatalf("unhandled fixture endpoint: %s", test.endpoint)
 			}
@@ -144,8 +149,8 @@ func TestModelProtocolChannelFlow(t *testing.T) {
 					t.Fatalf("error response: %s", writer.Body)
 				}
 			case test.endpoint == "/videos":
-				envelope := testDirectRecord(t, protocolJSON(t, writer.Body.String()))
-				data := testDirectRecord(t, envelope["data"])
+				envelope := protocolRecord(t, protocolJSON(t, writer.Body.String()))
+				data := protocolRecord(t, envelope["data"])
 				if envelope["code"] != float64(0) || data["id"] != taskID || data["task_id"] != "upstream-job" || data["model"] != test.modelName || data["channelId"] != channel.ID || data["userChannelId"] != localID || data["status"] != "processing" {
 					t.Fatalf("video response: %s", writer.Body)
 				}
@@ -159,14 +164,10 @@ func TestModelProtocolChannelFlow(t *testing.T) {
 						t.Fatalf("poll response: %#v, %v", update, err)
 					}
 				}
-			case test.endpoint == "/audio/speech":
-				if writer.Body.String() != test.wantResponse || writer.Header().Get("Content-Type") != "application/octet-stream" {
-					t.Fatalf("audio response: %v %q", writer.Header(), writer.Body.String())
-				}
 			default:
 				body := protocolJSON(t, writer.Body.String())
 				if strings.HasPrefix(test.endpoint, "/images/") {
-					delete(testDirectRecord(t, body), "created")
+					delete(protocolRecord(t, body), "created")
 				}
 				assertProtocolJSONValue(t, body, firstNonEmpty(test.wantResponse, test.payload))
 			}
@@ -175,6 +176,57 @@ func TestModelProtocolChannelFlow(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("standalone text is not forwarded or persisted", func(t *testing.T) {
+		const keyID = 50
+		record := model.UserSub2APIKey{UserID: user.ID, KeyID: keyID, Name: "fixture", Platform: "openai", UpstreamStatus: "active", Enabled: true, ModelsJSON: `["future-model","gpt-image-2","gemini-2.5-flash"]`, Ciphertext: sealFixtureKey(t, user.ID, keyID, "remote-key")}
+		if err := db.Save(&record).Error; err != nil {
+			t.Fatal(err)
+		}
+		geminiKey := record
+		geminiKey.KeyID++
+		geminiKey.Platform = "gemini"
+		geminiKey.Ciphertext = sealFixtureKey(t, user.ID, geminiKey.KeyID, "remote-key")
+		if err := db.Create(&geminiKey).Error; err != nil {
+			t.Fatal(err)
+		}
+		blockProtocolNetwork(t)
+		for _, test := range []struct {
+			name, endpoint, body string
+			handle               http.HandlerFunc
+			keyID                int64
+		}{
+			{"chat with input image", "/chat/completions", `{"model":"future-model","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://media.invalid/input.png"}}]}]}`, AIChatCompletions, keyID},
+			{"Gemini text", "/chat/completions", `{"model":"gemini-2.5-flash","contents":[],"generationConfig":{"responseModalities":["TEXT"]}}`, AIChatCompletions, geminiKey.KeyID},
+			{"Gemini text via image path", "/images/generations", `{"model":"gemini-2.5-flash","contents":[],"generationConfig":{"responseModalities":["TEXT"]}}`, AIImagesGenerations, geminiKey.KeyID},
+			{"image model requesting only text", "/chat/completions", `{"model":"gpt-image-2","messages":[],"modalities":["text"]}`, AIChatCompletions, keyID},
+			{"wrong image modality dialect", "/chat/completions", `{"model":"future-model","messages":[],"generationConfig":{"responseModalities":["IMAGE"]}}`, AIChatCompletions, keyID},
+			{"Responses text", "/responses", `{"model":"future-model","input":"Write a caption"}`, AIResponses, keyID},
+			{"Responses disables image tool", "/responses", `{"model":"future-model","input":"Write a caption","tools":[{"type":"image_generation"}],"tool_choice":"none"}`, AIResponses, keyID},
+		} {
+			t.Run(test.name, func(t *testing.T) {
+				assertForbidden := func(handle http.HandlerFunc, endpoint, body string) {
+					t.Helper()
+					req := httptest.NewRequest(http.MethodPost, "/api/v1"+endpoint, strings.NewReader(body))
+					req.Header.Set("Content-Type", "application/json")
+					req.Header.Set(sub2APIKeyIDHeader, service.FormatSub2APIKeyChannelID(test.keyID))
+					req = req.WithContext(service.WithUser(req.Context(), model.PublicUser(user)))
+					rec := httptest.NewRecorder()
+					handle(rec, req)
+					if rec.Code != http.StatusForbidden {
+						t.Fatalf("POST %s returned %d: %s", endpoint, rec.Code, rec.Body)
+					}
+					assertProtocolJSONValue(t, protocolJSON(t, rec.Body.String()), `{"code":1,"data":null,"msg":"独立 AI 文本生成已暂停"}`)
+				}
+				assertForbidden(test.handle, test.endpoint, test.body)
+				assertForbidden(CreateCanvasImageTask, "/canvas/image-tasks", fmt.Sprintf(`{"endpoint":%q,"request":%s}`, test.endpoint, test.body))
+			})
+		}
+		var count int64
+		if err := db.Model(&model.CanvasImageTask{}).Where("user_id = ?", user.ID).Count(&count).Error; err != nil || count != 0 {
+			t.Fatalf("standalone text created %d canvas image tasks: %v", count, err)
+		}
+	})
 }
 
 func sealFixtureKey(t *testing.T, userID string, keyID int64, plaintext string) string {

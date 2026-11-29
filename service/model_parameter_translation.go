@@ -30,7 +30,7 @@ var parameterTranslationVariables = []string{
 	"model", "prompt", "size", "aspectRatio", "quality", "count", "images",
 	"resolution", "seconds", "mode", "negativePrompt", "generateAudio", "watermark",
 	"draftTaskId",
-	"videos", "audios", "firstFrame", "lastFrame", "voice", "audioFormat", "speed", "instructions",
+	"videos", "audios", "firstFrame", "lastFrame",
 }
 var parameterTranslationMethods = []string{"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
 var parameterTranslationCache = struct {
@@ -293,7 +293,7 @@ func ReadParameterTranslationInput(body []byte) (*ParameterTranslationInput, err
 	if err := json.Unmarshal(body, &request); err != nil || request.Input == nil {
 		return nil, errors.New("自定义调用参数格式错误")
 	}
-	if !slices.Contains([]string{"image", "video", "audio"}, request.Input.Kind) {
+	if !slices.Contains([]string{"image", "video"}, request.Input.Kind) {
 		return nil, errors.New("自定义调用缺少媒体类型")
 	}
 	for key, value := range request.Input.Variables {
@@ -345,7 +345,10 @@ func videoTaskParameterTranslation(task model.VideoTask, channel model.ModelChan
 	if json.Unmarshal([]byte(task.ParameterTranslationSnapshot), &snapshot) != nil {
 		return nil, snapshot, errors.New("视频任务自定义查询快照无效")
 	}
-	channel.ParameterTranslation, channel.BaseURL, channel.Protocol, channel.Timeout = snapshot.Source, snapshot.BaseURL, snapshot.Protocol, snapshot.Timeout
+	channel.ParameterTranslation, channel.Protocol, channel.Timeout = snapshot.Source, snapshot.Protocol, snapshot.Timeout
+	if IsSub2APIGatewayURL(snapshot.BaseURL) {
+		channel.BaseURL = snapshot.BaseURL
+	}
 	translation, err := NewParameterTranslation(channel, task.Model, snapshot.Variables)
 	if err != nil {
 		return nil, snapshot, err
@@ -377,6 +380,9 @@ func ParameterTranslationVideoContent(ctx context.Context, task model.VideoTask,
 	}
 	request, _, err := translation.request(ctx, taskID != "", taskID)
 	if err != nil {
+		return nil, err
+	}
+	if err := translation.validateGatewayRequest(request); err != nil {
 		return nil, err
 	}
 	content, err := url.Parse(snapshot.Completed[taskID].ContentURL)
@@ -738,6 +744,13 @@ type ParameterTranslationResult struct {
 	Retryable    bool `json:"-"`
 }
 
+func (translation *ParameterTranslation) validateGatewayRequest(request *http.Request) error {
+	if strings.HasPrefix(translation.channel.ID, "sub2api-key:") && !IsSub2APIGatewayURL(request.URL.String()) {
+		return errors.New("目标地址不在允许的 Sub2API 网关范围内")
+	}
+	return nil
+}
+
 func (translation *ParameterTranslation) Send(ctx context.Context, kind string, query bool, taskID string, downloadRequest ...*http.Request) (ParameterTranslationResult, error) {
 	result := ParameterTranslationResult{Status: "processing"}
 	request, responseType, err := translation.request(ctx, query, taskID, downloadRequest...)
@@ -745,6 +758,11 @@ func (translation *ParameterTranslation) Send(ctx context.Context, kind string, 
 		return result, err
 	}
 	download := len(downloadRequest) > 0
+	if !download {
+		if err := translation.validateGatewayRequest(request); err != nil {
+			return result, err
+		}
+	}
 	if !query && !download {
 		translation.Submission = request
 	}
@@ -874,14 +892,7 @@ func (translation *ParameterTranslation) Send(ctx context.Context, kind string, 
 	}
 	mimeType := result.ContentType
 	if !strings.HasPrefix(mimeType, kind+"/") {
-		mimeType = map[string]string{"image": "image/png", "video": "video/mp4", "audio": "audio/mpeg"}[kind]
-		if kind == "audio" {
-			if format := translation.runtime.Get("audioFormat"); format != nil {
-				if mime := map[string]string{"wav": "audio/wav", "opus": "audio/opus", "aac": "audio/aac", "flac": "audio/flac", "pcm": "audio/pcm"}[format.String()]; mime != "" {
-					mimeType = mime
-				}
-			}
-		}
+		mimeType = map[string]string{"image": "image/png", "video": "video/mp4"}[kind]
 	}
 	result.URLs = ParameterTranslationMediaURLs(value, kind, mimeType, 0)
 	if kind == "video" {

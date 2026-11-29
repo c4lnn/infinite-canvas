@@ -12,7 +12,6 @@ import { fetchUserConfig } from "@/services/api/user-config";
 import { STORAGE_SYNC_FAILED_EVENT, defaultUserStorageProvider, defaultUserWebDAVStorageProvider, saveUserStorageProvider, saveUserWebDAVStorageProvider } from "@/services/image-storage";
 import { defaultConfig, useConfigStore, type AiConfig } from "@/stores/use-config-store";
 import { useUserStore } from "@/stores/use-user-store";
-import { useChannelTranslationStore } from "@/stores/use-channel-translation-store";
 
 export function ClientRootInit({ children }: { children: ReactNode }) {
     const { message } = App.useApp();
@@ -85,39 +84,33 @@ export function ClientRootInit({ children }: { children: ReactNode }) {
         if (!token || !user?.id) return;
         const accountToken = token;
         const accountId = user.id;
-        const translationRevision = useChannelTranslationStore.getState().revisions[accountId] || 0;
         let canceled = false;
         void Promise.all([fetchUserConfig(accountToken), fetchSub2APIState(accountToken).catch(() => null)])
-            .then(async ([payload, sub2apiPayload]) => {
+            .then(([payload, sub2apiPayload]) => {
                 if (canceled || useUserStore.getState().token !== accountToken || useUserStore.getState().user?.id !== accountId) return;
                 const syncS3 = payload.modelConfig?.syncStorageConfig === true;
                 const syncWebDAV = payload.modelConfig?.syncWebDAVStorageConfig === true;
                 if (payload.modelConfig) {
                     const {
-                        channelTranslations,
+                        channelTranslations: _ignoredTranslations,
                         workflowChannels: _ignoredWorkflowChannels,
                         localChannels: _ignoredChannels,
                         models: _ignoredModels,
                         imageModels: _ignoredImg,
                         videoModels: _ignoredVid,
                         textModels: _ignoredTxt,
-                        audioModels: _ignoredAud,
                         imageModel: _ignoredImgDef,
                         videoModel: _ignoredVidDef,
                         textModel: _ignoredTxtDef,
-                        audioModel: _ignoredAudDef,
                         imageChannelId: _ignoredImgCh,
                         videoChannelId: _ignoredVidCh,
                         textChannelId: _ignoredTxtCh,
-                        audioChannelId: _ignoredAudCh,
                         activeChannelId: _ignoredActCh,
                         baseUrl: _ignoredBase,
                         apiKey: _ignoredKey,
                         channelMode: _ignoredMode,
                         ...preferenceConfig
                     } = payload.modelConfig as Record<string, unknown>;
-                    await useChannelTranslationStore.getState().replace(accountId, (channelTranslations as never) || [], translationRevision);
-                    if (canceled || useUserStore.getState().token !== accountToken || useUserStore.getState().user?.id !== accountId) return;
                     Object.entries(preferenceConfig).forEach(([key, value]) => updateConfig(key as keyof AiConfig, value as never));
                 }
                 if (sub2apiPayload) {

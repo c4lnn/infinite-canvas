@@ -40,8 +40,8 @@ import { IMAGE_MASK_EDIT_PROMPT_PREFIX } from "@/lib/image-reference-prompt";
 import { normalizeLocalChannels, useConfigStore, useEffectiveConfig, type AiConfig } from "@/stores/use-config-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { nanoid } from "nanoid";
-import { formatBytes, formatDuration, getDataUrlByteSize, readImageMeta } from "@/lib/image-utils";
-import { ImageRequestError, batchCanvasImageTaskStatus, createCanvasImageTask, deleteCanvasImageTask, listCanvasImageTasks, requestEdit, requestGeneration, type CanvasImageTask } from "@/services/api/image";
+import { formatBytes, formatDuration } from "@/lib/image-utils";
+import { ImageRequestError, batchCanvasImageTaskStatus, createCanvasImageTask, deleteCanvasImageTask, listCanvasImageTasks, type CanvasImageTask } from "@/services/api/image";
 import { deleteImageGenerationLogs, fetchImageGenerationLogs, saveImageGenerationLogs } from "@/services/api/generation-logs";
 import { deleteImagePreviews, deleteStoredImages, deleteUnusedImagePreviews, ensureImagePreview, getImagePreviewRevision, imageToDataUrl, previewUrlFor, resolveImageUrl, subscribeImagePreviews, uploadImage, uploadRemoteImageToServer } from "@/services/image-storage";
 import { useAssetStore } from "@/stores/use-asset-store";
@@ -156,8 +156,6 @@ export default function ImagePage() {
     const generationCount = Math.max(1, Math.min(10, Number(config.count) || 1));
     const pendingCount = results.filter((item) => item.status === "pending").length;
     const pendingLogCount = logs.filter((log) => log.status === "生成中" && log.task && !log.images.length).length;
-    const usesBackendImageTasks = (value: AiConfig) => value.channelMode === "remote" || (value.channelMode === "local" && Boolean(token));
-    const imageTaskConfig = () => effectiveConfigRef.current;
 
     const restorePendingLogResults = (sourceLogs: GenerationLog[]) => {
         const pendingLogs = sourceLogs.filter((log) => log.status === "生成中" && log.task && !log.images.length);
@@ -374,7 +372,7 @@ export default function ImagePage() {
         }
     };
 
-    const submitPersistentGenerationBatch = async (snapshot: RequestSnapshot) => {
+    const submitGenerationBatch = async (snapshot: RequestSnapshot) => {
         setPreviewLog(null);
         const taskCount = Math.max(1, Number(snapshot.displayConfig.count) || 1);
         const pendingLogs = Array.from({ length: taskCount }, () => {
@@ -402,16 +400,16 @@ export default function ImagePage() {
         setResults((value) => mergePendingLogResults(value, pendingLogs));
         setNow(Date.now());
 
-        const settled = await Promise.allSettled(pendingLogs.map((log, index) => createPersistentImageTask(log, snapshot, index, taskCount)));
+        const settled = await Promise.allSettled(pendingLogs.map((log) => createPersistentImageTask(log, snapshot)));
         const createdCount = settled.filter((item) => item.status === "fulfilled").length;
         if (createdCount) message.success(`已创建 ${createdCount} 个图片任务`);
         if (createdCount < pendingLogs.length) message.warning(`${pendingLogs.length - createdCount} 个图片任务创建失败`);
     };
 
-    const createPersistentImageTask = async (pendingLog: GenerationLog, snapshot: RequestSnapshot, index: number, taskCount: number) => {
+    const createPersistentImageTask = async (pendingLog: GenerationLog, snapshot: RequestSnapshot) => {
         try {
             const task = await createCanvasImageTask(
-                { ...snapshot.requestConfig, seedIndex: index, seedCount: taskCount, count: "1" } as AiConfig & { seedIndex?: number; seedCount?: number },
+                snapshot.requestConfig,
                 snapshot.text,
                 snapshot.references,
                 { source: "image-workbench", sourceId: pendingLog.id, clientTaskId: imageLogTaskId(pendingLog) },
@@ -426,90 +424,6 @@ export default function ImagePage() {
             setResults((value) => updateResultByLogId(value, pendingLog.id, { status: "failed", error: nextLog.errors[0], errorDetail: nextLog.errorDetails?.[0], durationMs: nextLog.durationMs, lastPolledAt: nextLog.lastPolledAt }));
             throw error;
         }
-    };
-    const submitGenerationBatch = async (snapshot: RequestSnapshot) => {
-        if (usesBackendImageTasks(snapshot.requestConfig)) {
-            await submitPersistentGenerationBatch(snapshot);
-            return;
-        }
-        setPreviewLog(null);
-        const taskCount = Math.max(1, Number(snapshot.displayConfig.count) || 1);
-        const taskIds = Array.from({ length: taskCount }, () => nanoid());
-        const pendingTasks = taskIds.map((id) => createPendingResult(id, snapshot));
-        setResults((value) => [...pendingTasks, ...value]);
-        setNow(Date.now());
-
-        const tasks = taskIds.map(async (id, index) => {
-            const taskStartedAt = performance.now();
-            try {
-                const image = await runGenerationTask(id, {
-                    ...snapshot,
-                    requestConfig: {
-                        ...snapshot.requestConfig,
-                        seedIndex: index,
-                        seedCount: taskCount,
-                    } as any,
-                });
-
-                if (!image) {
-                    throw new Error("接口没有返回图片");
-                }
-
-                const durableImage = {
-                    ...image,
-                    storageKey: image.storageKey || "",
-                };
-                
-                // 更新结果状态
-                setResults((value) => updateResult(value, id, { image: durableImage }));
-                
-                // 立即保存单张成功日志
-                await saveLog(
-                    buildLog({
-                        prompt: snapshot.text,
-                        model: snapshot.displayConfig.imageModel || snapshot.displayConfig.model,
-                        config: { ...snapshot.displayConfig, count: "1" },
-                        references: snapshot.references,
-                        durationMs: performance.now() - taskStartedAt,
-                        successCount: 1,
-                        failCount: 0,
-                        status: "成功",
-                        images: [durableImage],
-                        errors: [],
-                        errorDetails: [],
-                        categoryIds: activeResultCategoryId ? [activeResultCategoryId] : [],
-                    }),
-                );
-                message.success("图片已生成");
-            } catch (err) {
-                const errMsg = errorMessage(err);
-                const errDetail = errorDetail(err);
-                
-                // 立即保存单张失败日志
-                await saveLog(
-                    buildLog({
-                        prompt: snapshot.text,
-                        model: snapshot.displayConfig.imageModel || snapshot.displayConfig.model,
-                        config: { ...snapshot.displayConfig, count: "1" },
-                        references: snapshot.references,
-                        durationMs: performance.now() - taskStartedAt,
-                        successCount: 0,
-                        failCount: 1,
-                        status: "失败",
-                        images: [],
-                        errors: [errMsg],
-                        errorDetails: [errDetail],
-                        categoryIds: activeResultCategoryId ? [activeResultCategoryId] : [],
-                    }),
-                );
-                message.error(errMsg || "生成失败");
-            } finally {
-                // 任务完成，从进行中状态移除
-                setResults((value) => value.filter((item) => item.id !== id));
-            }
-        });
-
-        await Promise.allSettled(tasks);
     };
 
     const downloadImage = async (image: GeneratedImage, index: number) => {
@@ -656,7 +570,7 @@ export default function ImagePage() {
                 }),
             ).values(),
         );
-        await Promise.all(tasks.map((task) => deleteCanvasImageTask(imageTaskConfig(), task).catch(() => undefined)));
+        await Promise.all(tasks.map((task) => deleteCanvasImageTask(task).catch(() => undefined)));
     };
 
     const deleteAccountImageLogs = async (items: GenerationLog[]) => {
@@ -783,10 +697,10 @@ export default function ImagePage() {
     };
 
     const syncBackendImageTasks = async (baseLogs?: GenerationLog[]) => {
-        const currentConfig = imageTaskConfig();
+        const currentConfig = effectiveConfigRef.current;
         if (!token) return baseLogs || logsRef.current;
         try {
-            const tasks = await listCanvasImageTasks(currentConfig, ["image-workbench"]);
+            const tasks = await listCanvasImageTasks(["image-workbench"]);
             const recoverableTasks = tasks.filter(isRecoverableImageTask);
             if (!recoverableTasks.length) return baseLogs || logsRef.current;
             const currentLogs = baseLogs || (await readStoredLogs());
@@ -807,7 +721,7 @@ export default function ImagePage() {
         if (!ids.length) return;
         pendingLogs.forEach((log) => pollingLogIdsRef.current.add(log.id));
         try {
-            const tasks = await batchCanvasImageTaskStatus(imageTaskConfig(), ids);
+            const tasks = await batchCanvasImageTaskStatus(ids);
             const taskById = new Map(tasks.map((task) => [task.id, task]));
             await Promise.all(
                 pendingLogs.map(async (log) => {
@@ -935,11 +849,11 @@ export default function ImagePage() {
             message.error("请输入生图提示词");
             return null;
         }
-        const baseConfig = { ...effectiveConfig, ...configOverride };
+        const baseConfig = { ...effectiveConfig, ...configOverride, channelMode: "local" as const };
         const requestModel = configOverride?.imageModel || configOverride?.model || model;
         const requestChannelId = resolveImageChannelId(baseConfig, requestModel, configOverride?.imageChannelId, configOverride?.activeChannelId, baseConfig.imageChannelId, baseConfig.activeChannelId);
         const requestConfig = { ...baseConfig, model: requestModel, imageModel: requestModel, activeChannelId: requestChannelId, imageChannelId: requestChannelId, count: "1" };
-        if (!isAiConfigReady(requestConfig, requestModel)) {
+        if (!token || !isAiConfigReady(requestConfig, requestModel)) {
             message.warning("请先完成配置");
             openConfigDialog(true);
             return null;
@@ -950,22 +864,6 @@ export default function ImagePage() {
             displayConfig: buildGenerationLogConfig({ ...requestConfig, count: String(taskCount) }),
             references: [...referenceItems],
         };
-    };
-
-    const runGenerationTask = async (resultId: string, snapshot: RequestSnapshot) => {
-        const itemStartedAt = performance.now();
-        try {
-            const result = snapshot.references.length ? await requestEdit(snapshot.requestConfig, snapshot.text, snapshot.references) : await requestGeneration(snapshot.requestConfig, snapshot.text);
-            const image = result[0];
-            if (!image) throw new Error("接口没有返回图片");
-            const meta = image.width && image.height && image.mimeType ? { width: image.width, height: image.height, mimeType: image.mimeType } : await readImageMeta(image.dataUrl);
-            const nextImage: GeneratedImage = { ...image, durationMs: performance.now() - itemStartedAt, width: meta.width, height: meta.height, bytes: image.bytes || getDataUrlByteSize(image.dataUrl), mimeType: image.mimeType || meta.mimeType };
-            setResults((value) => updateResult(value, resultId, { status: "success", image: nextImage, durationMs: nextImage.durationMs }));
-            return nextImage;
-        } catch (error) {
-            setResults((value) => updateResult(value, resultId, { status: "failed", error: errorMessage(error), errorDetail: errorDetail(error), durationMs: performance.now() - itemStartedAt }));
-            throw error;
-        }
     };
 
     const retryResult = (result: GenerationResult) => {
@@ -2061,18 +1959,6 @@ function ReferenceThumbnailOverlay({ references, className = "" }: { references?
             {(references || []).length > visibleReferences.length ? <span className="px-1 text-[10px] text-white">+{(references || []).length - visibleReferences.length}</span> : null}
         </div>
     );
-}
-
-function createPendingResult(id: string, snapshot: RequestSnapshot): GenerationResult {
-    return {
-        id,
-        status: "pending",
-        createdAt: Date.now(),
-        prompt: snapshot.text,
-        model: snapshot.displayConfig.imageModel || snapshot.displayConfig.model,
-        config: snapshot.displayConfig,
-        references: snapshot.references,
-    };
 }
 
 function generationLogStorageKeys(log: GenerationLog) {

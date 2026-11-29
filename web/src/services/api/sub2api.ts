@@ -15,9 +15,6 @@ export type Sub2APIDefaultItem = {
 
 export type Sub2APIDefaults = {
     image: Sub2APIDefaultItem;
-    video: Sub2APIDefaultItem;
-    text: Sub2APIDefaultItem;
-    audio: Sub2APIDefaultItem;
 };
 
 export type Sub2APIKeyView = {
@@ -32,7 +29,7 @@ export type Sub2APIKeyView = {
     available: boolean;
     enabled: boolean;
     models: string[];
-    audioModels: string[];
+    imageModels: string[];
     lastSyncedAt: string;
     syncStale: boolean;
     syncError?: string;
@@ -97,5 +94,6 @@ export async function refreshSub2APIKeyModels(token: string, sub2apiToken = read
 }
 
 export async function saveSub2APIDefaults(token: string, defaults: Sub2APIDefaults) {
-    return apiPost<Sub2APIKeysPayload>("/api/v1/sub2api/defaults", defaults, token);
+    const { keyId, model } = defaults.image;
+    return apiPost<Sub2APIKeysPayload>("/api/v1/sub2api/defaults", { image: { keyId, model } }, token);
 }

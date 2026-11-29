@@ -40,7 +40,7 @@ description: settings 表中 public 和 private 配置结构说明
 说明：
 
 - 用户身份完全复用同源 Sub2API 登录态，系统不提供本地注册或密码登录，`public.value` 不再包含 `auth` 字段。
-- 常规生图、视频、文本和音频调用均通过用户各自启用的 Sub2API API Key 发往部署固定的 Sub2API 网关，费用由 Sub2API 侧按 Key 结算；本项目不做本地计费，额度不足时由 Sub2API 请求失败。
+- 常规生图、视频和文本调用均通过用户各自启用的 Sub2API API Key 发往部署固定的 Sub2API 网关，费用由 Sub2API 侧按 Key 结算；本项目不做本地计费，额度不足时由 Sub2API 请求失败。
 - `public.value` 不再包含工作流配置（`availableWorkflows`、`channels`、`systemPrompts.workflow`、`systemPrompts.workflowAgent`）及旧模型白名单/计费配置。
 
 ## private.value

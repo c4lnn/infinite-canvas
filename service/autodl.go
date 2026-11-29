@@ -1,7 +1,6 @@
 package service
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -20,7 +19,7 @@ import (
 
 const autoDLAPIPath = "/api/v1/comfyui"
 
-type AutoDLInputRule struct {
+type autoDLInputRule struct {
 	Type      string   `json:"type"`
 	Required  bool     `json:"required"`
 	Default   any      `json:"default,omitempty"`
@@ -31,11 +30,9 @@ type AutoDLInputRule struct {
 	} `json:"options,omitempty"`
 }
 
-type AutoDLWorkflow struct {
-	UUID       string                    `json:"uuid"`
-	Name       string                    `json:"name"`
-	Kind       string                    `json:"kind"`
-	InputRules map[string]AutoDLInputRule `json:"input_rules,omitempty"`
+type autoDLWorkflow struct {
+	UUID       string                     `json:"uuid"`
+	InputRules map[string]autoDLInputRule `json:"input_rules"`
 }
 
 type autoDLMetadataEntry struct {
@@ -54,8 +51,6 @@ func IsAutoDLChannel(channel model.ModelChannel) bool {
 
 func AutoDLModelKind(modelName string) string {
 	switch strings.TrimSpace(modelName) {
-	case "indextts2-v1":
-		return "audio"
 	case "minimax_h3_b99_002", "minimax_h3_b99_001", "minimax_h3_b99_003_12s",
 		"wan2.2animate-v4-motion_retargeting", "minimax_h3_image_audio_to_video_v2_15s",
 		"minimax_h3_lightx2v_v5_15s", "minimax_h3_image_audio_to_video_v2",
@@ -80,68 +75,33 @@ func AutoDLTaskPath(id string, poll bool) string {
 	return prefix + url.PathEscape(strings.TrimSpace(id))
 }
 
-func AutoDLWorkflows(baseURL string) ([]AutoDLWorkflow, error) {
-	items := []AutoDLWorkflow{}
-	seen := map[string]bool{}
-	for page := 1; ; page++ {
-		body, _ := json.Marshal(map[string]int{"page_index": page, "page_size": 100})
-		data, err := readAutoDLMetadata(baseURL, autoDLAPIPath+"/workflows", body)
-		if err != nil {
-			return nil, err
-		}
-		var result struct {
-			List    []AutoDLWorkflow `json:"list"`
-			MaxPage int              `json:"max_page"`
-		}
-		if err := json.Unmarshal(data, &result); err != nil {
-			return nil, errors.New("AutoDL 工作流列表格式错误")
-		}
-		for _, item := range result.List {
-			if item.UUID != "" && !seen[item.UUID] {
-				item.Kind = AutoDLModelKind(item.UUID)
-				items = append(items, item)
-				seen[item.UUID] = true
-			}
-		}
-		if page >= result.MaxPage || len(result.List) == 0 {
-			return items, nil
-		}
-	}
-}
-
-func AutoDLWorkflowDetail(baseURL string, id string) (AutoDLWorkflow, error) {
-	data, err := readAutoDLMetadata(baseURL, autoDLAPIPath+"/workflows/"+url.PathEscape(strings.TrimSpace(id)), nil)
+func autoDLWorkflowDetail(baseURL string, id string) (autoDLWorkflow, error) {
+	data, err := readAutoDLMetadata(baseURL, autoDLAPIPath+"/workflows/"+url.PathEscape(strings.TrimSpace(id)))
 	if err != nil {
-		return AutoDLWorkflow{}, err
+		return autoDLWorkflow{}, err
 	}
-	var workflow AutoDLWorkflow
+	var workflow autoDLWorkflow
 	if json.Unmarshal(data, &workflow) != nil || workflow.UUID != strings.TrimSpace(id) || len(workflow.InputRules) == 0 {
-		return AutoDLWorkflow{}, errors.New("AutoDL 工作流详情格式错误")
+		return autoDLWorkflow{}, errors.New("AutoDL 工作流详情格式错误")
 	}
-	workflow.Kind = AutoDLModelKind(workflow.UUID)
 	return workflow, nil
 }
 
-func readAutoDLMetadata(baseURL string, path string, body []byte) (json.RawMessage, error) {
+func readAutoDLMetadata(baseURL string, path string) (json.RawMessage, error) {
 	parsed, err := url.Parse(strings.TrimSpace(baseURL))
 	if err != nil || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.Scheme != "http" && parsed.Scheme != "https" {
 		return nil, errors.New("AutoDL 渠道地址格式错误")
 	}
 	requestURL := BuildAutoDLURL(baseURL, path)
-	key := requestURL + string(body)
 	autoDLMetadataCache.Lock()
-	cached, found := autoDLMetadataCache.items[key]
+	cached, found := autoDLMetadataCache.items[requestURL]
 	autoDLMetadataCache.Unlock()
 	if found && time.Now().Before(cached.expires) {
 		return cached.data, nil
 	}
-	method := http.MethodGet
-	if len(body) > 0 {
-		method = http.MethodPost
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	request, err := http.NewRequestWithContext(ctx, method, requestURL, bytes.NewReader(body))
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -168,14 +128,14 @@ func readAutoDLMetadata(baseURL string, path string, body []byte) (json.RawMessa
 			delete(autoDLMetadataCache.items, entry)
 		}
 	}
-	autoDLMetadataCache.items[key] = autoDLMetadataEntry{root.Data, time.Now().Add(10 * time.Minute)}
+	autoDLMetadataCache.items[requestURL] = autoDLMetadataEntry{root.Data, time.Now().Add(10 * time.Minute)}
 	autoDLMetadataCache.Unlock()
 	return root.Data, nil
 }
 
-// 账号代理与直连请求规划共用字段映射；范围、默认值和枚举只读上游规则。
+// TranslateAutoDLRequest maps generation fields using the upstream workflow rules.
 func TranslateAutoDLRequest(baseURL string, modelName string, input map[string]any) ([]byte, error) {
-	workflow, err := AutoDLWorkflowDetail(baseURL, modelName)
+	workflow, err := autoDLWorkflowDetail(baseURL, modelName)
 	if err != nil {
 		return nil, err
 	}
@@ -237,9 +197,6 @@ func TranslateAutoDLRequest(baseURL string, modelName string, input map[string]a
 	if rule, exists := rules["resolution"]; exists {
 		output["resolution"] = autoDLResolution(input, rule)
 	}
-	if workflow.Kind == "audio" {
-		output["emo_control_method"] = rules["emo_control_method"].Default
-	}
 	for field, rule := range rules {
 		if rule.Required && field != "seed" && (!strings.HasPrefix(field, "emo_") || field == "emo_control_method") && autoDLString(output[field]) == "" {
 			return nil, fmt.Errorf("AutoDL 缺少必填参数：%s", field)
@@ -266,7 +223,7 @@ func autoDLStrings(value any) []string {
 	return result
 }
 
-func autoDLResolution(input map[string]any, rule AutoDLInputRule) string {
+func autoDLResolution(input map[string]any, rule autoDLInputRule) string {
 	quality := autoDLString(input["resolution_name"])
 	if quality == "" && autoDLString(input["size"]) == "" {
 		return autoDLString(rule.Default)
@@ -327,10 +284,9 @@ type AutoDLTaskResult struct {
 	ID       string
 	Status   string
 	URL      string
-	MimeType string
 }
 
-func ReadAutoDLTask(payload []byte, kind string) (AutoDLTaskResult, error) {
+func ReadAutoDLTask(payload []byte) (AutoDLTaskResult, error) {
 	var root struct {
 		Code string `json:"code"`
 		Msg  string `json:"msg"`
@@ -341,7 +297,6 @@ func ReadAutoDLTask(payload []byte, kind string) (AutoDLTaskResult, error) {
 			Results []struct {
 				Type       string `json:"type"`
 				URL        string `json:"url"`
-				FileType   string `json:"file_type"`
 				OutputType string `json:"output_type"`
 			} `json:"results"`
 		} `json:"data"`
@@ -358,14 +313,8 @@ func ReadAutoDLTask(payload []byte, kind string) (AutoDLTaskResult, error) {
 	}
 	for _, item := range root.Data.Results {
 		parsed, err := url.Parse(strings.TrimSpace(item.URL))
-		if item.Type == kind && (item.OutputType == "" || item.OutputType == "output") && err == nil && parsed.Host != "" && (parsed.Scheme == "https" || parsed.Scheme == "http") {
+		if item.Type == "video" && (item.OutputType == "" || item.OutputType == "output") && err == nil && parsed.Host != "" && (parsed.Scheme == "https" || parsed.Scheme == "http") {
 			result.URL = strings.TrimSpace(item.URL)
-			if item.FileType != "" {
-				result.MimeType = kind + "/" + strings.TrimPrefix(item.FileType, ".")
-			}
-			if result.MimeType == "audio/mp3" {
-				result.MimeType = "audio/mpeg"
-			}
 			break
 		}
 	}
@@ -373,53 +322,4 @@ func ReadAutoDLTask(payload []byte, kind string) (AutoDLTaskResult, error) {
 		return result, errors.New("AutoDL 任务完成但没有返回结果地址")
 	}
 	return result, nil
-}
-
-func WaitAutoDLAudio(ctx context.Context, channel model.ModelChannel, payload []byte) (AutoDLTaskResult, error) {
-	result, err := ReadAutoDLTask(payload, "audio")
-	if err != nil {
-		return result, err
-	}
-	if result.ID == "" {
-		return result, errors.New("AutoDL 没有返回任务 ID")
-	}
-	if result.Status == "completed" {
-		return result, nil
-	}
-	client := HTTPClientForChannel(channel)
-	ctx, cancel := context.WithTimeout(ctx, client.Timeout)
-	defer cancel()
-	ticker := time.NewTicker(3 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return result, errors.New("AutoDL 音频任务等待超时或已取消")
-		case <-ticker.C:
-			request, err := http.NewRequestWithContext(ctx, http.MethodGet, BuildAutoDLURL(channel.BaseURL, AutoDLTaskPath(result.ID, true)), nil)
-			if err != nil {
-				return result, err
-			}
-			SetModelChannelAuthHeader(request, channel)
-			response, err := client.Do(request)
-			if err != nil {
-				return result, err
-			}
-			body, readErr := io.ReadAll(io.LimitReader(response.Body, 1<<20))
-			response.Body.Close()
-			if readErr != nil {
-				return result, readErr
-			}
-			polled, err := ReadAutoDLTask(body, "audio")
-			if err != nil {
-				return polled, err
-			}
-			if response.StatusCode >= http.StatusBadRequest {
-				return polled, fmt.Errorf("AutoDL 任务查询失败：HTTP %d", response.StatusCode)
-			}
-			if polled.Status == "completed" {
-				return polled, nil
-			}
-		}
-	}
 }

@@ -45,7 +45,7 @@ func serveParameterTranslation(w http.ResponseWriter, r *http.Request, body []by
 	if input == nil && err == nil {
 		return false
 	}
-	if err == nil && ((input.Kind == "image" && path != "/images/generations" && path != "/images/edits") || (input.Kind == "audio" && path != "/audio/speech") || input.Kind == "video") {
+	if err == nil && (input.Kind != "image" || (path != "/images/generations" && path != "/images/edits")) {
 		Fail(w, "自定义调用类型与接口不一致")
 		return true
 	}
@@ -84,10 +84,6 @@ func serveParameterTranslation(w http.ResponseWriter, r *http.Request, body []by
 		return true
 	}
 	w.Header().Set("Content-Type", "application/json")
-	if input.Kind == "audio" {
-		_ = json.NewEncoder(w).Encode(map[string]any{"provider": "parameter-translation", "audio_url": result.URLs[0]})
-		return true
-	}
 	images := make([]map[string]string, 0, len(result.URLs))
 	for _, url := range result.URLs {
 		images = append(images, map[string]string{"url": url})

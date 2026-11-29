@@ -217,7 +217,6 @@ func runVideoTaskPoller() {
 	inFlight := sync.Map{}
 	lastCleanupAt := time.Time{}
 	lastImageCleanupAt := time.Time{}
-	lastAudioCleanupAt := time.Time{}
 	for range videoTaskPollWake {
 		for {
 			current := time.Now()
@@ -231,12 +230,8 @@ func runVideoTaskPoller() {
 			if imageErr != nil {
 				log.Printf("check active canvas image tasks failed err=%v", imageErr)
 			}
-			hasAudioTasks, audioErr := repository.HasActiveCanvasAudioTasks()
-			if audioErr != nil {
-				log.Printf("check active canvas audio tasks failed err=%v", audioErr)
-			}
-			if len(tasks) == 0 && !hasImageTasks && !hasAudioTasks {
-				if imageErr != nil || audioErr != nil {
+			if len(tasks) == 0 && !hasImageTasks {
+				if imageErr != nil {
 					waitForNextVideoTaskPoll()
 					continue
 				}
@@ -261,12 +256,6 @@ func runVideoTaskPoller() {
 					log.Printf("cleanup finished canvas image tasks failed err=%v", err)
 				}
 				lastImageCleanupAt = current
-			}
-			if hasAudioTasks && (lastAudioCleanupAt.IsZero() || current.Sub(lastAudioCleanupAt) >= videoTaskCleanupInterval) {
-				if err := repository.DeleteFinishedCanvasAudioTasksBefore(videoTaskTime(current.Add(-videoTaskFinishedRetention))); err != nil {
-					log.Printf("cleanup finished canvas audio tasks failed err=%v", err)
-				}
-				lastAudioCleanupAt = current
 			}
 			for _, task := range tasks {
 				if _, loaded := inFlight.LoadOrStore(task.ID, true); loaded {

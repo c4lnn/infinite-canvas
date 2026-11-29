@@ -5,9 +5,23 @@ import { useEffect, useState } from "react";
 import { App, Button, Image, Tag } from "antd";
 import { useRouter } from "next/navigation";
 
+import { withBasePath } from "@/constant/env";
 import { fetchPrompts, type Prompt } from "@/services/api/prompts";
 import { cn } from "@/lib/utils";
 import { useCanvasStore } from "./canvas/stores/use-canvas-store";
+
+const promptCoverPlaceholder = withBasePath("/logo.svg");
+
+function getHomePromptCover(coverUrl: string) {
+    if (!coverUrl?.trim()) return promptCoverPlaceholder;
+    try {
+        const url = new URL(coverUrl, window.location.href);
+        if (url.origin === window.location.origin && url.protocol === window.location.protocol) return url.href;
+    } catch {
+        return promptCoverPlaceholder;
+    }
+    return promptCoverPlaceholder;
+}
 
 export default function IndexPage() {
     const { message } = App.useApp();
@@ -20,7 +34,7 @@ export default function IndexPage() {
 
     useEffect(() => {
         void fetchPrompts({ pageSize: 12 })
-            .then((data) => setPromptShowcase(data.items))
+            .then(({ items }) => setPromptShowcase(items.map((item) => ({ ...item, coverUrl: getHomePromptCover(item.coverUrl) }))))
             .catch((error) => message.error(error instanceof Error ? error.message : "获取提示词失败"));
     }, [message]);
 
@@ -41,7 +55,7 @@ export default function IndexPage() {
                 <section className="relative flex min-h-[620px] flex-col items-center justify-center py-10 text-center sm:py-14">
                     <h1 className="text-4xl font-semibold tracking-tight text-stone-950 sm:text-5xl dark:text-stone-100">无限画布</h1>
                     <p className="mt-4 max-w-xl text-base leading-7 text-stone-500 dark:text-stone-400">
-                        用节点编排图片、视频和音频创作，所有提示词、参考和结果保存在同一张画布。
+                        用节点生成和编辑图片，所有提示词、参考和结果保存在同一张画布。
                     </p>
                     <Button type="primary" size="large" className="mt-8" icon={<Plus className="size-4" />} disabled={!hydrated} onClick={createAndEnter}>
                         新建画布
@@ -54,7 +68,7 @@ export default function IndexPage() {
                             <h2 className="text-3xl font-semibold text-stone-950 dark:text-stone-100">沉淀每一次好结果</h2>
                             <p className="mt-3 text-base leading-7 text-stone-500 dark:text-stone-400">收藏稳定出图的提示词、参考风格和结果图片，让下一次创作从已有经验开始。</p>
                         </div>
-                        <Button type="link" href="/prompts" className="justify-self-center md:justify-self-end" icon={<ArrowRight className="size-4" />} iconPlacement="end">
+                        <Button type="link" href={withBasePath("/prompts")} className="justify-self-center md:justify-self-end" icon={<ArrowRight className="size-4" />} iconPlacement="end">
                             提示词库
                         </Button>
                     </div>
@@ -74,7 +88,14 @@ export default function IndexPage() {
                                     index === 3 && "md:col-span-2",
                                 )}
                             >
-                                <img src={item.coverUrl} alt={item.title} className="h-full w-full object-cover transition duration-500 group-hover:scale-[1.03]" />
+                                <img
+                                    src={item.coverUrl}
+                                    alt={item.title}
+                                    className={cn(
+                                        "h-full w-full transition duration-500 group-hover:scale-[1.03]",
+                                        item.coverUrl === promptCoverPlaceholder ? "object-contain p-12 opacity-60 dark:invert" : "object-cover",
+                                    )}
+                                />
                                 <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/70 via-black/35 to-transparent p-4 text-white">
                                     <div className="mb-2 flex flex-wrap gap-1.5">
                                         {item.tags.slice(0, 2).map((tag) => (

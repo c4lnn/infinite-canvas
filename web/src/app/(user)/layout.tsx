@@ -19,23 +19,31 @@ export default function UserLayout({ children }: { children: ReactNode }) {
         }
         const syncCanvasAfterLogin = wasLoggedOutRef.current;
         const token = useUserStore.getState().token;
-        if (!token) return;
+        const userId = user.id;
+        if (!token || !userId) return;
         wasLoggedOutRef.current = false;
-        fetchUserConfig(token).then(async (config) => {
-            const syncEnabled = config.syncCapabilities?.userData === true;
-            const { useCanvasStore } = await import("@/app/(user)/canvas/stores/use-canvas-store");
+        let canceled = false;
+        void (async () => {
+            const [{ useCanvasStore }, { useAssetStore }, config] = await Promise.all([
+                import("@/app/(user)/canvas/stores/use-canvas-store"),
+                import("@/stores/use-asset-store"),
+                fetchUserConfig(token).catch(() => null),
+            ]);
+            if (canceled || useUserStore.getState().token !== token || useUserStore.getState().user?.id !== userId) return;
+            const syncEnabled = config?.syncCapabilities?.userData === true;
             const canvasStore = useCanvasStore.getState();
             canvasStore.setSyncEnabled(syncEnabled);
-            if (
-                syncCanvasAfterLogin &&
-                syncEnabled &&
-                canvasStore.hydrated
-            ) {
+            if (!canvasStore.hydrated) {
+                await useCanvasStore.persist.rehydrate();
+            } else if (syncCanvasAfterLogin && syncEnabled) {
                 void canvasStore.syncWithRemote(token, true);
             }
-            const { useAssetStore } = await import("@/stores/use-asset-store");
+            if (canceled || useUserStore.getState().token !== token || useUserStore.getState().user?.id !== userId) return;
             void useAssetStore.getState().hydrateAccountAssets(token, syncEnabled);
-        }).catch(() => { });
+        })();
+        return () => {
+            canceled = true;
+        };
     }, [isReady, user]);
 
     return (

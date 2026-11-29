@@ -4,8 +4,6 @@ import { type CSSProperties, type ReactNode } from "react";
 import { Input, Slider, Switch } from "antd";
 
 import { ImageSettingsTheme } from "@/components/image-settings-panel";
-import { useAutoDLWorkflow } from "@/hooks/use-autodl-workflow";
-import { getAutoDLCapabilities, isAutoDLConfig, normalizeAutoDLDuration } from "@/lib/autodl";
 import { isMiniMaxH3Config } from "@/lib/minimax-video";
 import { boolConfig, isSeedanceFastOrMiniModel, isSeedanceVideoModel, normalizeSeedanceRatio, normalizeSeedanceResolution, seedancePixelLabel, seedanceRatioOptions, seedanceResolutionOptions } from "@/lib/seedance-video";
 import { type CanvasTheme } from "@/lib/canvas-theme";
@@ -48,28 +46,23 @@ type VideoSettingsPanelProps = {
 
 export function VideoSettingsPanel({ config, modelName, onConfigChange, theme, showTitle = true, className = "w-[320px] space-y-4 rounded-2xl px-1 py-0.5", hideNegativePrompt = false, visualOnly = false }: VideoSettingsPanelProps) {
     const model = modelName || config.model || config.videoModel;
-    const autodl = isAutoDLConfig(config, model);
-    const { data: workflow } = useAutoDLWorkflow(config, model);
     if (isAPIMartKlingV26Config(config, modelName || config.model || config.videoModel) || isAPIMartKlingV3Config(config, modelName || config.model || config.videoModel) || isKIEKlingV3Config(config, modelName || config.model || config.videoModel)) {
         return <KlingV26VideoSettingsPanel config={config} modelName={modelName} onConfigChange={onConfigChange} theme={theme} showTitle={showTitle} className={className} hideNegativePrompt={hideNegativePrompt} visualOnly={visualOnly} />;
     }
-    if (!autodl && isSeedanceVideoModel(model)) {
+    if (isSeedanceVideoModel(model)) {
         return <SeedanceVideoSettingsPanel config={config} modelName={modelName} onConfigChange={onConfigChange} theme={theme} showTitle={showTitle} className={className} visualOnly={visualOnly} />;
     }
 
     const grokMode = config.videoMode === "fun" || config.videoMode === "spicy" ? config.videoMode : "normal";
     const cogVideoX3 = isCogVideoX3Model(model);
-    const seconds = autodl ? config.videoSeconds ?? "" : config.videoSeconds || "6";
-    const durationRule = getAutoDLCapabilities(workflow)?.duration;
-    const durationOptions = autodl && durationRule
-        ? durationRange(Math.ceil(durationRule.min ?? 1), Math.floor(durationRule.max ?? 15))
-        : isMiniMaxH3Config(config, model)
-            ? durationRange(4, 15)
-            : isAgnesVideoV25Model(model)
-                ? durationRange(4, 12)
-                : cogVideoX3
-                    ? COGVIDEOX3_DURATIONS.map(Number)
-                    : videoDurationOptionsForModel(model) || defaultDurationOptions;
+    const seconds = config.videoSeconds || "6";
+    const durationOptions = isMiniMaxH3Config(config, model)
+        ? durationRange(4, 15)
+        : isAgnesVideoV25Model(model)
+            ? durationRange(4, 12)
+            : cogVideoX3
+                ? COGVIDEOX3_DURATIONS.map(Number)
+                : videoDurationOptionsForModel(model) || defaultDurationOptions;
     const size = normalizeVideoSizeValue(config.size);
     const dimensions = readSizeDimensions(size);
     const resolution = normalizeVideoResolutionValue(config.vquality);
@@ -167,7 +160,7 @@ export function VideoSettingsPanel({ config, modelName, onConfigChange, theme, s
                 {!visualOnly ? (
                     <>
                         <SettingGroup title="秒数" color={theme.node.muted}>
-                            <VideoDurationField value={seconds} options={durationOptions} theme={theme} onChange={(value) => onConfigChange("videoSeconds", value)} onBlur={autodl ? (value) => onConfigChange("videoSeconds", normalizeAutoDLDuration(value, workflow)) : undefined} />
+                            <VideoDurationField value={seconds} options={durationOptions} theme={theme} onChange={(value) => onConfigChange("videoSeconds", value)} />
                         </SettingGroup>
                         {audioGenerationEnabled ? <AudioGenerationSetting checked={generateAudio} theme={theme} onChange={(checked) => onConfigChange("videoGenerateAudio", String(checked))} /> : null}
                     </>
@@ -395,7 +388,7 @@ function SettingGroup({ title, color, children }: { title: string; color: string
     );
 }
 
-function VideoDurationField({ value, options, theme, onChange, onBlur }: { value: string; options: readonly number[]; theme: CanvasTheme; onChange: (value: string) => void; onBlur?: (value: string) => void }) {
+function VideoDurationField({ value, options, theme, onChange }: { value: string; options: readonly number[]; theme: CanvasTheme; onChange: (value: string) => void }) {
     const seconds = Number(value.trim() || options[0]);
     const selectedIndex = options.reduce((best, option, index) => Math.abs(option - seconds) < Math.abs(options[best] - seconds) ? index : best, 0);
     return (
@@ -416,7 +409,7 @@ function VideoDurationField({ value, options, theme, onChange, onBlur }: { value
                     if (!event.target.matches(":focus-visible")) event.target.blur();
                 }}
             />
-            <NumberInput value={value} theme={theme} onChange={onChange} onBlur={onBlur} />
+            <NumberInput value={value} theme={theme} onChange={onChange} />
         </div>
     );
 }
@@ -449,8 +442,8 @@ function DimensionInput({ prefix, value, disabled, theme, onChange }: { prefix: 
     );
 }
 
-function NumberInput({ value, theme, onChange, onBlur }: { value: string; theme: CanvasTheme; onChange: (value: string) => void; onBlur?: (value: string) => void }) {
-    return <input type="number" className="h-9 w-full rounded-full border bg-transparent px-2 text-center text-sm outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none" style={{ borderColor: theme.node.stroke, color: theme.node.text, WebkitTextFillColor: theme.node.text }} value={value} onChange={(event) => onChange(event.target.value)} onBlur={(event) => onBlur?.(event.target.value)} onMouseDown={(event) => event.stopPropagation()} />;
+function NumberInput({ value, theme, onChange }: { value: string; theme: CanvasTheme; onChange: (value: string) => void }) {
+    return <input type="number" className="h-9 w-full rounded-full border bg-transparent px-2 text-center text-sm outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none" style={{ borderColor: theme.node.stroke, color: theme.node.text, WebkitTextFillColor: theme.node.text }} value={value} onChange={(event) => onChange(event.target.value)} onMouseDown={(event) => event.stopPropagation()} />;
 }
 
 function SizePreview({ width, height, color }: { width: number; height: number; color: string }) {

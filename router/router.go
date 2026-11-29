@@ -26,8 +26,6 @@ func New() *gin.Engine {
 	api.GET("/files/:id/content", func(c *gin.Context) {
 		handler.FileContent(c.Writer, c.Request, c.Param("id"))
 	})
-	api.POST("/ai/direct-request", gin.WrapF(handler.PrepareDirectAIRequest))
-	api.POST("/ai/autodl/workflows", gin.WrapF(handler.AutoDLWorkflows))
 	anonymousFiles := api.Group("/anonymous/files", middleware.AnonymousStorage)
 	anonymousFiles.POST("/session", func(c *gin.Context) { c.Status(http.StatusNoContent) })
 	anonymousFiles.POST("", gin.WrapF(handler.UploadFile))
@@ -40,8 +38,6 @@ func New() *gin.Engine {
 	v1.POST("/images/edits", gin.WrapF(handler.AIImagesEdits))
 	v1.POST("/responses", gin.WrapF(handler.AIResponses))
 	v1.POST("/chat/completions", gin.WrapF(handler.AIChatCompletions))
-	v1.POST("/audio/speech", gin.WrapF(handler.AIAudioSpeech))
-	v1.GET("/tts/voices", gin.WrapF(handler.AITTSVoices))
 	v1.POST("/canvas/tasks/stop", gin.WrapF(handler.StopCanvasTask))
 	v1.POST("/canvas/image-tasks", gin.WrapF(handler.CreateCanvasImageTask))
 	v1.GET("/canvas/image-tasks", gin.WrapF(handler.UserCanvasImageTasks))
@@ -51,10 +47,6 @@ func New() *gin.Engine {
 	})
 	v1.DELETE("/canvas/image-tasks/:id", func(c *gin.Context) {
 		handler.DeleteUserCanvasImageTask(c.Writer, c.Request, c.Param("id"))
-	})
-	v1.POST("/canvas/audio-tasks", gin.WrapF(handler.CreateCanvasAudioTask))
-	v1.GET("/canvas/audio-tasks/:id", func(c *gin.Context) {
-		handler.GetCanvasAudioTask(c.Writer, c.Request, c.Param("id"))
 	})
 	v1.POST("/ai-logs", gin.WrapF(handler.ClientAICallLog))
 	v1.POST("/videos", gin.WrapF(handler.AIVideos))
@@ -110,6 +102,7 @@ func New() *gin.Engine {
 	api.GET("/assets", middleware.OptionalAuth, gin.WrapF(handler.Assets))
 
 	admin := api.Group("/admin", middleware.AdminAuth)
+	admin.GET("/version-check", gin.WrapF(handler.AdminCheckVersion))
 	admin.GET("/users", gin.WrapF(handler.AdminUsers))
 	admin.POST("/users", gin.WrapF(handler.AdminSaveUser))
 	admin.DELETE("/users/:id", func(c *gin.Context) {

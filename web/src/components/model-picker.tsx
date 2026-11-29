@@ -5,7 +5,6 @@ import { Cpu } from "lucide-react";
 
 import { withBasePath } from "@/constant/env";
 import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select";
-import { useAutoDLWorkflowNames } from "@/hooks/use-autodl-workflow";
 import { cn } from "@/lib/utils";
 import { filterModelsByCapability, normalizeLocalChannels, type AiConfig, type ModelCapability } from "@/stores/use-config-store";
 
@@ -21,7 +20,7 @@ type ModelPickerProps = {
     onMissingConfig?: () => void;
 };
 
-type PickerOption = { key: string; channelId?: string; channelName: string; protocol?: string; baseUrl?: string; model: string };
+type PickerOption = { key: string; channelId?: string; channelName: string; model: string };
 
 export function ModelPicker({ config, value, channelId, capability, onChange, className, fullWidth = false, placeholder = "选择模型", onMissingConfig }: ModelPickerProps) {
     const pickerId = useId();
@@ -29,12 +28,10 @@ export function ModelPicker({ config, value, channelId, capability, onChange, cl
 
     const channelOptions = useMemo<PickerOption[]>(() => {
         return normalizeLocalChannels(config).flatMap((channel) =>
-            filterModelsByCapability(channel.models ?? [], capability, channel.protocol || "", channel.modelCapabilities).map((model) => ({
+            (capability === "image" && channel.imageModels ? channel.imageModels : filterModelsByCapability(channel.models ?? [], capability, channel.protocol || "", channel.modelCapabilities)).map((model) => ({
                 key: `${channel.id}::${model}`,
                 channelId: channel.id,
                 channelName: channel.name || "API Key",
-                protocol: channel.protocol,
-                baseUrl: channel.baseUrl,
                 model,
             })),
         );
@@ -50,7 +47,6 @@ export function ModelPicker({ config, value, channelId, capability, onChange, cl
         return counts;
     }, [channelOptions]);
 
-    const modelLabel = useAutoDLWorkflowNames(channelOptions);
     const currentOption = useMemo<PickerOption | undefined>(() => {
         if (!value) return undefined;
         if (channelId) {
@@ -65,12 +61,11 @@ export function ModelPicker({ config, value, channelId, capability, onChange, cl
     const currentValue = current && currentOption ? currentOption.key : "";
     const triggerText = useMemo(() => {
         if (!current) return placeholder;
-        const baseLabel = modelLabel(current, currentOption) || current;
         if (currentOption?.channelName && (duplicateModelCounts.get(current) || 0) > 1) {
-            return `${baseLabel} (${currentOption.channelName})`;
+            return `${current} (${currentOption.channelName})`;
         }
-        return baseLabel;
-    }, [current, currentOption, duplicateModelCounts, modelLabel, placeholder]);
+        return current;
+    }, [current, currentOption, duplicateModelCounts, placeholder]);
 
     useEffect(() => {
         if (value && currentOption?.channelId && !channelId) {
@@ -130,8 +125,8 @@ export function ModelPicker({ config, value, channelId, capability, onChange, cl
             >
                 {options.length ? (
                     options.map((option) => (
-                        <SelectItem key={option.key} value={option.key} textValue={`${modelLabel(option.model, option)} ${option.model} ${option.channelName}`}>
-                            <ModelLabel model={option.model} label={modelLabel(option.model, option)} channelName={option.channelName} />
+                        <SelectItem key={option.key} value={option.key} textValue={`${option.model} ${option.channelName}`}>
+                            <ModelLabel model={option.model} channelName={option.channelName} />
                         </SelectItem>
                     ))
                 ) : (
@@ -144,11 +139,11 @@ export function ModelPicker({ config, value, channelId, capability, onChange, cl
     );
 }
 
-function ModelLabel({ model, label, channelName }: { model: string; label?: string; channelName?: string }) {
+function ModelLabel({ model, channelName }: { model: string; channelName?: string }) {
     return (
         <span className="flex min-w-0 items-center gap-2">
             <ModelIcon model={model} />
-            <span className="truncate" title={model}>{label || model}</span>
+            <span className="truncate" title={model}>{model}</span>
             {channelName ? <span className="ml-auto max-w-40 shrink-0 truncate text-xs opacity-60" title={channelName}>{channelName}</span> : null}
         </span>
     );

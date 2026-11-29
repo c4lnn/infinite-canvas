@@ -48,4 +48,4 @@ your-domain.com {
 
 1. 先打开 `https://your-domain.com/login` 登录 Sub2API（Sub2API 的 `admin` 角色会自动映射为画布管理员）。
 2. 访问 `https://your-domain.com/studio` 进入无限画布。
-3. 打开右上角「配置与用户偏好」弹窗，勾选并确认要启用的 Sub2API API Key（若尚无 Key 可按弹窗提示前往 `/keys` 创建），随后分别为生图、视频、文本、音频选择 Key 与默认模型即可开始创作。
+3. 打开右上角「配置与用户偏好」弹窗，勾选并确认要启用的 Sub2API API Key（若尚无 Key 可按弹窗提示前往 `/keys` 创建），然后为生图选择默认 Key 和模型。

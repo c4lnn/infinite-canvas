@@ -339,55 +339,65 @@ func normalizeUniqueModels(models []string) []string {
 	return out
 }
 
-func decodeSub2APIDefaults(raw string) model.Sub2APIDefaults {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return model.Sub2APIDefaults{}
-	}
+func readSub2APIImageDefault(raw string) model.Sub2APIDefaultItem {
 	var defaults model.Sub2APIDefaults
-	_ = json.Unmarshal([]byte(trimmed), &defaults)
-	return defaults
+	_ = json.Unmarshal([]byte(raw), &defaults)
+	return defaults.Image
 }
 
-func encodeSub2APIDefaults(defaults model.Sub2APIDefaults) string {
+func writeSub2APIImageDefault(state *model.UserSub2APIState, image model.Sub2APIDefaultItem) error {
+	// 保留暂停能力的设置，生图只更新自己的字段。
+	var defaults map[string]json.RawMessage
+	if state.DefaultsJSON != "" {
+		if err := json.Unmarshal([]byte(state.DefaultsJSON), &defaults); err != nil {
+			return err
+		}
+	}
+	if defaults == nil {
+		defaults = make(map[string]json.RawMessage, 1)
+	}
+	item, err := json.Marshal(image)
+	if err != nil {
+		return err
+	}
+	defaults["image"] = item
 	data, err := json.Marshal(defaults)
 	if err != nil {
-		return "{}"
+		return err
 	}
-	return string(data)
+	state.DefaultsJSON = string(data)
+	return nil
 }
 
-func IsSub2APIAudioModel(modelName string, platform string) bool {
-	lower := strings.ToLower(strings.TrimSpace(modelName))
-	if lower == "" {
+// IsSub2APIImageModel identifies image generation and editing models surfaced by the gateway model list.
+func IsSub2APIImageModel(modelName, protocol string) bool {
+	name := strings.ToLower(strings.TrimSpace(modelName))
+	if slices.ContainsFunc([]string{"video", "seedance", "sora", "veo", "kling", "hailuo", "minimax-h3", "skyreels", "happyhorse", "runway", "aleph", "vidu", "pixverse", "omni-flash", "infinitalk", "animate-v4", "motion_retargeting", "r2v", "audio", "tts", "speech", "voice", "music", "sound", "elevenlabs", "suno", "lyrics", "vocal", "midi", "wav"}, func(marker string) bool {
+		return strings.Contains(name, marker)
+	}) {
 		return false
 	}
-	base := lower
-	if idx := strings.LastIndex(base, "/"); idx >= 0 {
-		base = base[idx+1:]
+	if strings.Contains(name, "grok-imagine") && slices.ContainsFunc([]string{"/upscale", "/extend", "1-5-preview", "1.5-preview"}, func(marker string) bool {
+		return strings.Contains(name, marker)
+	}) {
+		return false
 	}
-	if base == "tts" || strings.HasPrefix(base, "grok-voice-") {
-		return true
+	if protocol == ModelChannelProtocolGemini {
+		return strings.Contains(name, "image")
 	}
-	if strings.EqualFold(strings.TrimSpace(platform), "gemini") {
-		return strings.Contains(lower, "tts")
-	}
-	for _, token := range []string{"audio", "tts", "speech", "voice", "music", "sound", "elevenlabs", "suno", "lyrics", "vocal", "midi", "wav"} {
-		if strings.Contains(lower, token) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc([]string{"image", "nano-banana", "nanobanana", "seedream", "cogview", "dall-e", "dalle", "imagen", "flux", "kontext", "ideogram", "recraft", "sdxl", "stable-diffusion", "midjourney", "gemini-omni-character", "grok-imagine"}, func(marker string) bool {
+		return strings.Contains(name, marker)
+	})
 }
 
-func Sub2APIKeyAudioModels(models []string, platform string) []string {
-	out := make([]string, 0)
-	for _, m := range models {
-		if IsSub2APIAudioModel(m, platform) {
-			out = append(out, m)
+func sub2APIImageModels(models []string, protocol string) []string {
+	images := []string{}
+	for _, name := range models {
+		if IsSub2APIImageModel(name, protocol) {
+			images = append(images, name)
 		}
 	}
-	return out
+	return images
 }
 
 func toSub2APIKeyView(record model.UserSub2APIKey) model.Sub2APIKeyView {
@@ -395,6 +405,7 @@ func toSub2APIKeyView(record model.UserSub2APIKey) model.Sub2APIKeyView {
 	if record.Enabled && keyRecordAvailable(record) {
 		models = decodeModelsJSON(record.ModelsJSON)
 	}
+	protocol := Sub2APIProtocolForPlatform(record.Platform)
 	return model.Sub2APIKeyView{
 		ID:             record.KeyID,
 		ChannelID:      FormatSub2APIKeyChannelID(record.KeyID),
@@ -402,12 +413,12 @@ func toSub2APIKeyView(record model.UserSub2APIKey) model.Sub2APIKeyView {
 		GroupID:        record.GroupID,
 		GroupName:      strings.TrimSpace(record.GroupName),
 		Platform:       strings.TrimSpace(record.Platform),
-		Protocol:       Sub2APIProtocolForPlatform(record.Platform),
+		Protocol:       protocol,
 		UpstreamStatus: firstNonEmpty(strings.TrimSpace(record.UpstreamStatus), "active"),
 		Available:      keyRecordAvailable(record),
 		Enabled:        record.Enabled && keyRecordAvailable(record),
 		Models:         models,
-		AudioModels:    Sub2APIKeyAudioModels(models, record.Platform),
+		ImageModels:    sub2APIImageModels(models, protocol),
 		LastSyncedAt:   record.LastSyncedAt,
 		SyncStale:      record.SyncStale,
 		SyncError:      record.SyncError,
@@ -427,7 +438,7 @@ func buildSub2APIPayload(records []model.UserSub2APIKey, state model.UserSub2API
 	}
 	return model.Sub2APIKeysPayload{
 		Keys:          views,
-		Defaults:      decodeSub2APIDefaults(state.DefaultsJSON),
+		Defaults:      model.Sub2APIDefaults{Image: revalidateSub2APIImageDefault(readSub2APIImageDefault(state.DefaultsJSON), records)},
 		SyncRevision:  state.SyncRevision,
 		UpstreamTotal: upstreamTotal,
 		ListSyncError: listSyncError,
@@ -435,61 +446,34 @@ func buildSub2APIPayload(records []model.UserSub2APIKey, state model.UserSub2API
 	}
 }
 
-func revalidateSub2APIDefaultItem(item model.Sub2APIDefaultItem, capability string, byID map[int64]model.UserSub2APIKey) (model.Sub2APIDefaultItem, bool) {
-	if item.KeyID == 0 {
-		if item.Model != "" {
-			item.Model = ""
-			return item, true
-		}
-		return item, false
+func revalidateSub2APIImageDefault(item model.Sub2APIDefaultItem, keys []model.UserSub2APIKey) model.Sub2APIDefaultItem {
+	if item.KeyID == 0 && item.Model == "" {
+		return item
 	}
-	key, ok := byID[item.KeyID]
-	if !ok || !key.Enabled || !keyRecordAvailable(key) {
+	index := slices.IndexFunc(keys, func(key model.UserSub2APIKey) bool { return item.KeyID == key.KeyID })
+	if index < 0 || !keys[index].Enabled || !keyRecordAvailable(keys[index]) {
 		return model.Sub2APIDefaultItem{
-			KeyID:            0,
-			Model:            "",
 			ReselectRequired: true,
 			InvalidReason:    "原默认 API Key 已停用或不可用，请重新选择",
-		}, true
-	}
-	if strings.TrimSpace(item.Model) == "" {
-		return item, false
-	}
-	// 仅在最近一次刷新已成功（非 SyncStale）且已有模型清单时判定模型移除，避免临时网络抖动清空默认模型。
-	if key.LastSyncedAt != "" && !key.SyncStale {
-		models := decodeModelsJSON(key.ModelsJSON)
-		allowed := models
-		if capability == "audio" {
-			allowed = Sub2APIKeyAudioModels(models, key.Platform)
-		}
-		if !slices.Contains(allowed, item.Model) {
-			return model.Sub2APIDefaultItem{
-				KeyID:            item.KeyID,
-				Model:            "",
-				ReselectRequired: true,
-				InvalidReason:    fmt.Sprintf("模型 %s 在所选 API Key 下已不可用，请重新选择", item.Model),
-			}, true
 		}
 	}
-	return item, false
+	key := keys[index]
+	if !IsSub2APIImageModel(item.Model, Sub2APIProtocolForPlatform(key.Platform)) || !slices.Contains(decodeModelsJSON(key.ModelsJSON), item.Model) {
+		return model.Sub2APIDefaultItem{
+			ReselectRequired: true,
+			InvalidReason:    "原默认生图模型在所选 API Key 下已不可用，请重新选择",
+		}
+	}
+	return item
 }
 
-func revalidateSub2APIDefaults(defaults model.Sub2APIDefaults, keys []model.UserSub2APIKey) (model.Sub2APIDefaults, bool) {
-	byID := make(map[int64]model.UserSub2APIKey, len(keys))
-	for _, k := range keys {
-		byID[k.KeyID] = k
+func revalidateStoredSub2APIImageDefault(state *model.UserSub2APIState, keys []model.UserSub2APIKey) (bool, error) {
+	image := readSub2APIImageDefault(state.DefaultsJSON)
+	next := revalidateSub2APIImageDefault(image, keys)
+	if next == image {
+		return false, nil
 	}
-	var changed bool
-	var c bool
-	defaults.Image, c = revalidateSub2APIDefaultItem(defaults.Image, "image", byID)
-	changed = changed || c
-	defaults.Video, c = revalidateSub2APIDefaultItem(defaults.Video, "video", byID)
-	changed = changed || c
-	defaults.Text, c = revalidateSub2APIDefaultItem(defaults.Text, "text", byID)
-	changed = changed || c
-	defaults.Audio, c = revalidateSub2APIDefaultItem(defaults.Audio, "audio", byID)
-	changed = changed || c
-	return defaults, changed
+	return true, writeSub2APIImageDefault(state, next)
 }
 
 // GetSub2APIConfigState 读取当前用户在服务端已持久化的 Sub2API Key 与默认模型状态（不请求 Sub2API 管理面）。
@@ -509,9 +493,147 @@ func GetSub2APIConfigState(userID string) (model.Sub2APIKeysPayload, error) {
 	return buildSub2APIPayload(keys, state, len(keys), "", false), nil
 }
 
+func claimSub2APIRevisions(userID string, bumpList bool, bumpSync bool) (int64, int64, error) {
+	var listRev, syncRev int64
+	err := repository.WithSub2APITransaction(func(tx *gorm.DB) error {
+		state := model.UserSub2APIState{UserID: userID}
+		_ = tx.Where("user_id = ?", userID).First(&state).Error
+		if bumpList {
+			state.ListRevision++
+		}
+		if bumpSync {
+			state.SyncRevision++
+		}
+		listRev = state.ListRevision
+		syncRev = state.SyncRevision
+		timestamp := now()
+		state.CreatedAt = firstNonEmpty(state.CreatedAt, timestamp)
+		state.UpdatedAt = timestamp
+		return tx.Save(&state).Error
+	})
+	return listRev, syncRev, err
+}
+
+func loadLatestSub2APIPayloadInTx(tx *gorm.DB, userID string, staleIgnored bool) (model.Sub2APIKeysPayload, error) {
+	state := model.UserSub2APIState{UserID: userID}
+	_ = tx.Where("user_id = ?", userID).First(&state).Error
+	var keys []model.UserSub2APIKey
+	if err := tx.Where("user_id = ?", userID).Order("key_id asc").Find(&keys).Error; err != nil {
+		return model.Sub2APIKeysPayload{}, err
+	}
+	return buildSub2APIPayload(keys, state, len(keys), "", staleIgnored), nil
+}
+
+func applyUpstreamKeysInTx(
+	tx *gorm.DB,
+	userID string,
+	upstreamKeys []sub2APIUpstreamKey,
+	selectedSet map[int64]bool,
+	explicitSelection bool,
+	purgeMissing bool,
+	timestamp string,
+) ([]gatewayModelSyncTask, error) {
+	var existing []model.UserSub2APIKey
+	if err := tx.Where("user_id = ?", userID).Order("key_id asc").Find(&existing).Error; err != nil {
+		return nil, err
+	}
+	existingByID := make(map[int64]model.UserSub2APIKey, len(existing))
+	for _, item := range existing {
+		existingByID[item.KeyID] = item
+	}
+
+	var syncTasks []gatewayModelSyncTask
+	seenUpstream := make(map[int64]bool, len(upstreamKeys))
+	for _, up := range upstreamKeys {
+		seenUpstream[up.ID] = true
+		status, available := resolveUpstreamKeyStatus(up)
+		prev, hadPrev := existingByID[up.ID]
+		groupID := int64(0)
+		if up.GroupID != nil {
+			groupID = *up.GroupID
+		}
+		groupName, platform := "", ""
+		if up.Group != nil {
+			if groupID == 0 {
+				groupID = up.Group.ID
+			}
+			groupName = strings.TrimSpace(up.Group.Name)
+			platform = strings.ToLower(strings.TrimSpace(up.Group.Platform))
+		}
+		record := model.UserSub2APIKey{
+			UserID:         userID,
+			KeyID:          up.ID,
+			Name:           strings.TrimSpace(up.Name),
+			GroupID:        groupID,
+			GroupName:      groupName,
+			Platform:       platform,
+			UpstreamStatus: status,
+			CreatedAt:      timestamp,
+			UpdatedAt:      timestamp,
+		}
+		if hadPrev {
+			record.CreatedAt = firstNonEmpty(prev.CreatedAt, timestamp)
+			record.ModelsJSON = prev.ModelsJSON
+			record.LastSyncedAt = prev.LastSyncedAt
+			record.SyncStale = prev.SyncStale
+			record.SyncError = prev.SyncError
+		}
+		enable := false
+		if explicitSelection {
+			enable = selectedSet[up.ID] && available
+		} else {
+			enable = hadPrev && prev.Enabled && available
+		}
+		record.Enabled = enable
+		if enable {
+			if strings.TrimSpace(up.Key) != "" {
+				enc, encErr := encryptSub2APIKey(userID, up.ID, up.Key)
+				if encErr != nil {
+					return nil, encErr
+				}
+				record.Ciphertext = enc
+				if explicitSelection {
+					syncTasks = append(syncTasks, gatewayModelSyncTask{keyID: up.ID, plaintext: up.Key})
+				}
+			} else if !explicitSelection && hadPrev {
+				record.Ciphertext = prev.Ciphertext
+			}
+		} else {
+			record.Ciphertext = ""
+			if explicitSelection {
+				record.SyncError = ""
+				record.SyncStale = false
+			}
+		}
+		if err := tx.Save(&record).Error; err != nil {
+			return nil, err
+		}
+	}
+
+	if purgeMissing {
+		// 上游已删除的 Key：停用并彻底移除本地记录与密文。
+		for _, prev := range existing {
+			if seenUpstream[prev.KeyID] {
+				continue
+			}
+			if err := tx.Where("user_id = ? AND key_id = ?", userID, prev.KeyID).Delete(&model.UserSub2APIKey{}).Error; err != nil {
+				return nil, err
+			}
+		}
+	}
+	return syncTasks, nil
+}
+
 // SyncSub2APIKeys 分页拉取 Sub2API /api/v1/keys 元数据并清理上游已删除/停用的启用凭据。
 func SyncSub2APIKeys(ctx context.Context, userID string, sub2apiToken string, meta Sub2APIClientMeta) (model.Sub2APIKeysPayload, error) {
 	userID = strings.TrimSpace(userID)
+	if err := verifySub2APITokenMatchesUser(userID, sub2apiToken); err != nil {
+		return model.Sub2APIKeysPayload{}, err
+	}
+	listRev, _, err := claimSub2APIRevisions(userID, true, false)
+	if err != nil {
+		return model.Sub2APIKeysPayload{}, err
+	}
 	upstreamKeys, upstreamTotal, err := fetchAllSub2APIUpstreamKeys(ctx, userID, sub2apiToken, meta)
 	if err != nil {
 		if st, ok := err.(interface{ HTTPStatus() int }); ok && st.HTTPStatus() == http.StatusUnauthorized {
@@ -526,92 +648,34 @@ func SyncSub2APIKeys(ctx context.Context, userID string, sub2apiToken string, me
 		return fallback, nil
 	}
 
-	var savedKeys []model.UserSub2APIKey
-	var savedState model.UserSub2APIState
+	var (
+		savedKeys    []model.UserSub2APIKey
+		savedState   model.UserSub2APIState
+		stalePayload model.Sub2APIKeysPayload
+		staleIgnored bool
+	)
 	err = repository.WithSub2APITransaction(func(tx *gorm.DB) error {
-		var existing []model.UserSub2APIKey
-		if err := tx.Where("user_id = ?", userID).Order("key_id asc").Find(&existing).Error; err != nil {
-			return err
-		}
-		existingByID := make(map[int64]model.UserSub2APIKey, len(existing))
-		for _, item := range existing {
-			existingByID[item.KeyID] = item
-		}
 		state := model.UserSub2APIState{UserID: userID}
 		_ = tx.Where("user_id = ?", userID).First(&state).Error
+		if state.ListRevision != listRev {
+			staleIgnored = true
+			var loadErr error
+			stalePayload, loadErr = loadLatestSub2APIPayloadInTx(tx, userID, true)
+			return loadErr
+		}
 
 		timestamp := now()
-		seenUpstream := make(map[int64]bool, len(upstreamKeys))
-		for _, up := range upstreamKeys {
-			seenUpstream[up.ID] = true
-			status, available := resolveUpstreamKeyStatus(up)
-			prev, hadPrev := existingByID[up.ID]
-			groupID := int64(0)
-			if up.GroupID != nil {
-				groupID = *up.GroupID
-			}
-			groupName, platform := "", ""
-			if up.Group != nil {
-				if groupID == 0 {
-					groupID = up.Group.ID
-				}
-				groupName = strings.TrimSpace(up.Group.Name)
-				platform = strings.ToLower(strings.TrimSpace(up.Group.Platform))
-			}
-			record := model.UserSub2APIKey{
-				UserID:         userID,
-				KeyID:          up.ID,
-				Name:           strings.TrimSpace(up.Name),
-				GroupID:        groupID,
-				GroupName:      groupName,
-				Platform:       platform,
-				UpstreamStatus: status,
-				CreatedAt:      timestamp,
-				UpdatedAt:      timestamp,
-			}
-			if hadPrev {
-				record.CreatedAt = firstNonEmpty(prev.CreatedAt, timestamp)
-				record.ModelsJSON = prev.ModelsJSON
-				record.LastSyncedAt = prev.LastSyncedAt
-				record.SyncStale = prev.SyncStale
-				record.SyncError = prev.SyncError
-				if prev.Enabled && available {
-					record.Enabled = true
-					if strings.TrimSpace(up.Key) != "" {
-						enc, encErr := encryptSub2APIKey(userID, up.ID, up.Key)
-						if encErr != nil {
-							return encErr
-						}
-						record.Ciphertext = enc
-					} else {
-						record.Ciphertext = prev.Ciphertext
-					}
-				} else {
-					record.Enabled = false
-					record.Ciphertext = ""
-				}
-			}
-			if err := tx.Save(&record).Error; err != nil {
-				return err
-			}
+		if _, err := applyUpstreamKeysInTx(tx, userID, upstreamKeys, nil, false, true, timestamp); err != nil {
+			return err
 		}
-
-		// 上游已删除的 Key：停用并彻底移除本地记录与密文。
-		for _, prev := range existing {
-			if seenUpstream[prev.KeyID] {
-				continue
-			}
-			if err := tx.Where("user_id = ? AND key_id = ?", userID, prev.KeyID).Delete(&model.UserSub2APIKey{}).Error; err != nil {
-				return err
-			}
-		}
-
 		if err := tx.Where("user_id = ?", userID).Order("key_id asc").Find(&savedKeys).Error; err != nil {
 			return err
 		}
-		defaults := decodeSub2APIDefaults(state.DefaultsJSON)
-		if nextDefaults, changed := revalidateSub2APIDefaults(defaults, savedKeys); changed || state.CreatedAt == "" {
-			state.DefaultsJSON = encodeSub2APIDefaults(nextDefaults)
+		changed, err := revalidateStoredSub2APIImageDefault(&state, savedKeys)
+		if err != nil {
+			return err
+		}
+		if changed || state.CreatedAt == "" {
 			state.CreatedAt = firstNonEmpty(state.CreatedAt, timestamp)
 			state.UpdatedAt = timestamp
 			if err := tx.Save(&state).Error; err != nil {
@@ -623,6 +687,9 @@ func SyncSub2APIKeys(ctx context.Context, userID string, sub2apiToken string, me
 	})
 	if err != nil {
 		return model.Sub2APIKeysPayload{}, err
+	}
+	if staleIgnored {
+		return stalePayload, nil
 	}
 	return buildSub2APIPayload(savedKeys, savedState, upstreamTotal, "", false), nil
 }
@@ -689,6 +756,14 @@ func fetchGatewayModelsForKey(ctx context.Context, apiKey string) ([]string, err
 // ConfirmEnabledSub2APIKeys 核验勾选的 Key 归属与状态，加密持久化已启用 Key，并逐把向固定网关拉取模型列表。
 func ConfirmEnabledSub2APIKeys(ctx context.Context, userID string, sub2apiToken string, selectedKeyIDs []int64, meta Sub2APIClientMeta) (model.Sub2APIKeysPayload, error) {
 	userID = strings.TrimSpace(userID)
+	if err := verifySub2APITokenMatchesUser(userID, sub2apiToken); err != nil {
+		return model.Sub2APIKeysPayload{}, err
+	}
+	listRev, revision, err := claimSub2APIRevisions(userID, true, true)
+	if err != nil {
+		return model.Sub2APIKeysPayload{}, err
+	}
+
 	upstreamKeys, upstreamTotal, err := fetchAllSub2APIUpstreamKeys(ctx, userID, sub2apiToken, meta)
 	if err != nil {
 		return model.Sub2APIKeysPayload{}, err
@@ -716,90 +791,35 @@ func ConfirmEnabledSub2APIKeys(ctx context.Context, userID string, sub2apiToken 
 		selectedSet[id] = true
 	}
 
-	var revision int64
-	var syncTasks []gatewayModelSyncTask
+	var (
+		syncTasks    []gatewayModelSyncTask
+		stalePayload model.Sub2APIKeysPayload
+		staleIgnored bool
+	)
 	err = repository.WithSub2APITransaction(func(tx *gorm.DB) error {
-		var existing []model.UserSub2APIKey
-		if err := tx.Where("user_id = ?", userID).Order("key_id asc").Find(&existing).Error; err != nil {
-			return err
-		}
-		existingByID := make(map[int64]model.UserSub2APIKey, len(existing))
-		for _, item := range existing {
-			existingByID[item.KeyID] = item
-		}
 		state := model.UserSub2APIState{UserID: userID}
 		_ = tx.Where("user_id = ?", userID).First(&state).Error
-		state.SyncRevision++
-		revision = state.SyncRevision
+		if state.SyncRevision != revision {
+			staleIgnored = true
+			var loadErr error
+			stalePayload, loadErr = loadLatestSub2APIPayloadInTx(tx, userID, true)
+			return loadErr
+		}
 
 		timestamp := now()
-		seenUpstream := make(map[int64]bool, len(upstreamKeys))
-		for _, up := range upstreamKeys {
-			seenUpstream[up.ID] = true
-			status, available := resolveUpstreamKeyStatus(up)
-			prev, hadPrev := existingByID[up.ID]
-			groupID := int64(0)
-			if up.GroupID != nil {
-				groupID = *up.GroupID
-			}
-			groupName, platform := "", ""
-			if up.Group != nil {
-				if groupID == 0 {
-					groupID = up.Group.ID
-				}
-				groupName = strings.TrimSpace(up.Group.Name)
-				platform = strings.ToLower(strings.TrimSpace(up.Group.Platform))
-			}
-			enable := selectedSet[up.ID] && available
-			record := model.UserSub2APIKey{
-				UserID:         userID,
-				KeyID:          up.ID,
-				Name:           strings.TrimSpace(up.Name),
-				GroupID:        groupID,
-				GroupName:      groupName,
-				Platform:       platform,
-				UpstreamStatus: status,
-				Enabled:        enable,
-				CreatedAt:      timestamp,
-				UpdatedAt:      timestamp,
-			}
-			if hadPrev {
-				record.CreatedAt = firstNonEmpty(prev.CreatedAt, timestamp)
-				record.ModelsJSON = prev.ModelsJSON
-				record.LastSyncedAt = prev.LastSyncedAt
-				record.SyncStale = prev.SyncStale
-				record.SyncError = prev.SyncError
-			}
-			if enable {
-				enc, encErr := encryptSub2APIKey(userID, up.ID, up.Key)
-				if encErr != nil {
-					return encErr
-				}
-				record.Ciphertext = enc
-				syncTasks = append(syncTasks, gatewayModelSyncTask{keyID: up.ID, plaintext: up.Key})
-			} else {
-				record.Ciphertext = ""
-				record.SyncError = ""
-				record.SyncStale = false
-			}
-			if err := tx.Save(&record).Error; err != nil {
-				return err
-			}
-		}
-		for _, prev := range existing {
-			if !seenUpstream[prev.KeyID] {
-				if err := tx.Where("user_id = ? AND key_id = ?", userID, prev.KeyID).Delete(&model.UserSub2APIKey{}).Error; err != nil {
-					return err
-				}
-			}
+		var applyErr error
+		syncTasks, applyErr = applyUpstreamKeysInTx(tx, userID, upstreamKeys, selectedSet, true, state.ListRevision == listRev, timestamp)
+		if applyErr != nil {
+			return applyErr
 		}
 
 		var currentKeys []model.UserSub2APIKey
 		if err := tx.Where("user_id = ?", userID).Order("key_id asc").Find(&currentKeys).Error; err != nil {
 			return err
 		}
-		defaults, _ := revalidateSub2APIDefaults(decodeSub2APIDefaults(state.DefaultsJSON), currentKeys)
-		state.DefaultsJSON = encodeSub2APIDefaults(defaults)
+		if _, err := revalidateStoredSub2APIImageDefault(&state, currentKeys); err != nil {
+			return err
+		}
 		state.CreatedAt = firstNonEmpty(state.CreatedAt, timestamp)
 		state.UpdatedAt = timestamp
 		return tx.Save(&state).Error
@@ -807,42 +827,82 @@ func ConfirmEnabledSub2APIKeys(ctx context.Context, userID string, sub2apiToken 
 	if err != nil {
 		return model.Sub2APIKeysPayload{}, err
 	}
+	if staleIgnored {
+		return stalePayload, nil
+	}
 
-	return executeModelSyncForRevision(ctx, userID, revision, syncTasks, upstreamTotal)
+	return executeModelSyncForRevision(ctx, userID, revision, syncTasks, upstreamTotal, "")
 }
 
 // RefreshEnabledSub2APIKeyModels 手动触发已启用 Key 的模型刷新；如提供 sub2apiToken 则先同步上游 Key 可用状态。
 func RefreshEnabledSub2APIKeyModels(ctx context.Context, userID string, sub2apiToken string, meta Sub2APIClientMeta) (model.Sub2APIKeysPayload, error) {
 	userID = strings.TrimSpace(userID)
-	upstreamTotal := 0
-	if strings.TrimSpace(sub2apiToken) != "" {
-		synced, err := SyncSub2APIKeys(ctx, userID, sub2apiToken, meta)
-		if err != nil {
+	hasToken := strings.TrimSpace(sub2apiToken) != ""
+	if hasToken {
+		if err := verifySub2APITokenMatchesUser(userID, sub2apiToken); err != nil {
 			return model.Sub2APIKeysPayload{}, err
 		}
-		upstreamTotal = synced.UpstreamTotal
+	}
+	listRev, revision, err := claimSub2APIRevisions(userID, hasToken, true)
+	if err != nil {
+		return model.Sub2APIKeysPayload{}, err
 	}
 
-	var revision int64
-	var syncTasks []gatewayModelSyncTask
-	err := repository.WithSub2APITransaction(func(tx *gorm.DB) error {
+	var (
+		upstreamKeys  []sub2APIUpstreamKey
+		upstreamTotal int
+		listSyncError string
+	)
+	if hasToken {
+		fetchedKeys, fetchedTotal, fetchErr := fetchAllSub2APIUpstreamKeys(ctx, userID, sub2apiToken, meta)
+		if fetchErr != nil {
+			if st, ok := fetchErr.(interface{ HTTPStatus() int }); ok && st.HTTPStatus() == http.StatusUnauthorized {
+				return model.Sub2APIKeysPayload{}, fetchErr
+			}
+			listSyncError = fetchErr.Error()
+		} else {
+			upstreamKeys = fetchedKeys
+			upstreamTotal = fetchedTotal
+		}
+	}
+
+	var (
+		syncTasks    []gatewayModelSyncTask
+		stalePayload model.Sub2APIKeysPayload
+		staleIgnored bool
+	)
+	err = repository.WithSub2APITransaction(func(tx *gorm.DB) error {
 		state := model.UserSub2APIState{UserID: userID}
 		_ = tx.Where("user_id = ?", userID).First(&state).Error
-		state.SyncRevision++
-		revision = state.SyncRevision
+		if state.SyncRevision != revision {
+			staleIgnored = true
+			var loadErr error
+			stalePayload, loadErr = loadLatestSub2APIPayloadInTx(tx, userID, true)
+			return loadErr
+		}
+
 		timestamp := now()
+		if hasToken && listSyncError == "" && state.ListRevision == listRev {
+			if _, applyErr := applyUpstreamKeysInTx(tx, userID, upstreamKeys, nil, false, true, timestamp); applyErr != nil {
+				return applyErr
+			}
+		}
+
+		var allKeys []model.UserSub2APIKey
+		if err := tx.Where("user_id = ?", userID).Order("key_id asc").Find(&allKeys).Error; err != nil {
+			return err
+		}
+		if _, err := revalidateStoredSub2APIImageDefault(&state, allKeys); err != nil {
+			return err
+		}
 		state.CreatedAt = firstNonEmpty(state.CreatedAt, timestamp)
 		state.UpdatedAt = timestamp
 		if err := tx.Save(&state).Error; err != nil {
 			return err
 		}
 
-		var keys []model.UserSub2APIKey
-		if err := tx.Where("user_id = ? AND enabled = ?", userID, true).Order("key_id asc").Find(&keys).Error; err != nil {
-			return err
-		}
-		for _, k := range keys {
-			if !keyRecordAvailable(k) {
+		for _, k := range allKeys {
+			if !k.Enabled || !keyRecordAvailable(k) {
 				continue
 			}
 			plain, decErr := decryptSub2APIKey(userID, k.KeyID, k.Ciphertext)
@@ -856,10 +916,13 @@ func RefreshEnabledSub2APIKeyModels(ctx context.Context, userID string, sub2apiT
 	if err != nil {
 		return model.Sub2APIKeysPayload{}, err
 	}
-	return executeModelSyncForRevision(ctx, userID, revision, syncTasks, upstreamTotal)
+	if staleIgnored {
+		return stalePayload, nil
+	}
+	return executeModelSyncForRevision(ctx, userID, revision, syncTasks, upstreamTotal, listSyncError)
 }
 
-func executeModelSyncForRevision(ctx context.Context, userID string, revision int64, tasks []gatewayModelSyncTask, upstreamTotal int) (model.Sub2APIKeysPayload, error) {
+func executeModelSyncForRevision(ctx context.Context, userID string, revision int64, tasks []gatewayModelSyncTask, upstreamTotal int, listSyncError string) (model.Sub2APIKeysPayload, error) {
 	results := make(map[int64]gatewayModelSyncResult, len(tasks))
 	for _, task := range tasks {
 		models, err := fetchGatewayModelsForKey(ctx, task.plaintext)
@@ -913,8 +976,9 @@ func executeModelSyncForRevision(ctx context.Context, userID string, revision in
 			}
 		}
 
-		defaults, _ := revalidateSub2APIDefaults(decodeSub2APIDefaults(state.DefaultsJSON), keys)
-		state.DefaultsJSON = encodeSub2APIDefaults(defaults)
+		if _, err := revalidateStoredSub2APIImageDefault(&state, keys); err != nil {
+			return err
+		}
 		state.UpdatedAt = timestamp
 		if err := tx.Save(&state).Error; err != nil {
 			return err
@@ -926,10 +990,10 @@ func executeModelSyncForRevision(ctx context.Context, userID string, revision in
 	if err != nil {
 		return model.Sub2APIKeysPayload{}, err
 	}
-	return buildSub2APIPayload(finalKeys, finalState, upstreamTotal, "", staleIgnored), nil
+	return buildSub2APIPayload(finalKeys, finalState, upstreamTotal, listSyncError, staleIgnored), nil
 }
 
-func validateDefaultInputItem(item model.Sub2APIDefaultItem, capability string, byID map[int64]model.UserSub2APIKey) (model.Sub2APIDefaultItem, error) {
+func validateSub2APIImageDefault(item model.Sub2APIDefaultItem, keys []model.UserSub2APIKey) (model.Sub2APIDefaultItem, error) {
 	modelName := strings.TrimSpace(item.Model)
 	if item.KeyID == 0 {
 		if modelName != "" {
@@ -937,25 +1001,22 @@ func validateDefaultInputItem(item model.Sub2APIDefaultItem, capability string, 
 		}
 		return model.Sub2APIDefaultItem{}, nil
 	}
-	key, exists := byID[item.KeyID]
-	if !exists || !key.Enabled || !keyRecordAvailable(key) {
+	index := slices.IndexFunc(keys, func(key model.UserSub2APIKey) bool { return item.KeyID == key.KeyID })
+	if index < 0 || !keys[index].Enabled || !keyRecordAvailable(keys[index]) {
 		return model.Sub2APIDefaultItem{}, statusError{status: http.StatusBadRequest, message: "所选 API Key 未启用、不可用或不属于当前用户"}
 	}
-	if modelName == "" {
-		return model.Sub2APIDefaultItem{KeyID: item.KeyID, Model: ""}, nil
+	key := keys[index]
+	if !IsSub2APIImageModel(modelName, Sub2APIProtocolForPlatform(key.Platform)) {
+		return model.Sub2APIDefaultItem{}, statusError{status: http.StatusBadRequest, message: "请选择所选 API Key 支持的生图模型"}
 	}
 	models := decodeModelsJSON(key.ModelsJSON)
-	allowed := models
-	if capability == "audio" {
-		allowed = Sub2APIKeyAudioModels(models, key.Platform)
-	}
-	if !slices.Contains(allowed, modelName) {
+	if !slices.Contains(models, modelName) {
 		return model.Sub2APIDefaultItem{}, statusError{status: http.StatusBadRequest, message: fmt.Sprintf("所选 API Key「%s」不包含可用模型 %s", firstNonEmpty(key.Name, strconv.FormatInt(key.KeyID, 10)), modelName)}
 	}
 	return model.Sub2APIDefaultItem{KeyID: item.KeyID, Model: modelName}, nil
 }
 
-// SaveSub2APIDefaults 校验并保存当前用户四类能力默认 { keyId, model } 组合，禁止跨用户或未启用 Key 引用。
+// SaveSub2APIDefaults 校验并保存当前用户的生图默认组合。
 func SaveSub2APIDefaults(userID string, input model.Sub2APIDefaults) (model.Sub2APIKeysPayload, error) {
 	userID = strings.TrimSpace(userID)
 	if userID == "" {
@@ -970,29 +1031,19 @@ func SaveSub2APIDefaults(userID string, input model.Sub2APIDefaults) (model.Sub2
 		if err := tx.Where("user_id = ?", userID).Order("key_id asc").Find(&savedKeys).Error; err != nil {
 			return err
 		}
-		byID := make(map[int64]model.UserSub2APIKey, len(savedKeys))
-		for _, k := range savedKeys {
-			byID[k.KeyID] = k
-		}
-		var normalized model.Sub2APIDefaults
-		var err error
-		if normalized.Image, err = validateDefaultInputItem(input.Image, "image", byID); err != nil {
-			return err
-		}
-		if normalized.Video, err = validateDefaultInputItem(input.Video, "video", byID); err != nil {
-			return err
-		}
-		if normalized.Text, err = validateDefaultInputItem(input.Text, "text", byID); err != nil {
-			return err
-		}
-		if normalized.Audio, err = validateDefaultInputItem(input.Audio, "audio", byID); err != nil {
+		image, err := validateSub2APIImageDefault(input.Image, savedKeys)
+		if err != nil {
 			return err
 		}
 
 		state := model.UserSub2APIState{UserID: userID}
-		_ = tx.Where("user_id = ?", userID).First(&state).Error
+		if err := tx.Where("user_id = ?", userID).First(&state).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
 		timestamp := now()
-		state.DefaultsJSON = encodeSub2APIDefaults(normalized)
+		if err := writeSub2APIImageDefault(&state, image); err != nil {
+			return err
+		}
 		state.CreatedAt = firstNonEmpty(state.CreatedAt, timestamp)
 		state.UpdatedAt = timestamp
 		if err := tx.Save(&state).Error; err != nil {
@@ -1008,7 +1059,7 @@ func SaveSub2APIDefaults(userID string, input model.Sub2APIDefaults) (model.Sub2
 }
 
 // SelectUserSub2APIChannel 校验当前用户已启用 Key 与模型组合，解密凭据并构造固定指向 Sub2APIGatewayBaseURL 的通道。
-func SelectUserSub2APIChannel(userID string, keyRef string, modelName string, endpoint string) (model.ModelChannel, int64, error) {
+func SelectUserSub2APIChannel(userID string, keyRef string, modelName string) (model.ModelChannel, int64, error) {
 	userID = strings.TrimSpace(userID)
 	modelName = strings.TrimSpace(modelName)
 	if userID == "" {
@@ -1029,11 +1080,7 @@ func SelectUserSub2APIChannel(userID string, keyRef string, modelName string, en
 		return model.ModelChannel{}, 0, statusError{status: http.StatusForbidden, message: "所选 Sub2API API Key 未启用或无权使用"}
 	}
 	models := decodeModelsJSON(record.ModelsJSON)
-	allowed := models
-	if strings.HasPrefix(endpoint, "/audio/") || strings.HasPrefix(endpoint, "/tts/") {
-		allowed = Sub2APIKeyAudioModels(models, record.Platform)
-	}
-	if !slices.Contains(allowed, modelName) {
+	if !slices.Contains(models, modelName) {
 		return model.ModelChannel{}, 0, statusError{status: http.StatusBadRequest, message: "所选 Sub2API API Key 不支持该模型"}
 	}
 	plainKey, err := decryptSub2APIKey(userID, keyID, record.Ciphertext)

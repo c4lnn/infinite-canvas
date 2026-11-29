@@ -6,6 +6,7 @@
     "scripts": {
         "dev": "next dev --webpack -H 0.0.0.0 -p 3000",
         "build": "next build",
+        "typecheck": "next typegen && tsc --noEmit",
         "start": "next start",
         "format": "prettier --write .",
         "format:check": "prettier --check ."

@@ -11,8 +11,8 @@ description: 画布本地存储、节点结构、媒体文件与清理机制
 
 当前画布项目主要保存在浏览器本地：
 
-- 画布项目 JSON：`localForage`，数据库名 `infinite-canvas`，storeName `app_state`，key 为 `infinite-canvas:canvas_store`。
-- 我的素材 JSON：`localForage`，数据库名 `infinite-canvas`，storeName `app_state`，key 为 `infinite-canvas:asset_store`。
+- 画布项目 JSON：`localForage`，数据库名 `infinite-canvas`，storeName `app_state`，按账号隔离 key 为 `infinite-canvas:canvas_store:<userId>`。
+- 我的素材 JSON：`localForage`，数据库名 `infinite-canvas`，storeName `app_state`，按账号隔离 key 为 `infinite-canvas:asset_store:<userId>`。
 - 图片 Blob：单独存到 `localForage` 实例，数据库名 `infinite-canvas`，storeName `image_files`。
 - 视频等媒体 Blob：单独存到 `localForage` 实例，数据库名 `infinite-canvas`，storeName `media_files`。
 
@@ -52,7 +52,7 @@ type CanvasProject = {
 ```ts
 type CanvasNodeData = {
   id: string;
-  type: "image" | "text" | "config" | "video";
+  type: "image" | "text" | "config" | "video" | "audio" | "panorama" | "director" | "group";
   title: string;
   position: { x: number; y: number };
   width: number;
@@ -64,7 +64,7 @@ type CanvasNodeData = {
 通用字段：
 
 - `id`：节点 ID。
-- `type`：节点类型，当前有图片、文本、生成配置、视频四类。
+- `type`：节点类型，包括图片、文本、生成配置、视频、音频、全景图、导演台和组。
 - `title`：节点标题。
 - `position`：画布世界坐标，不是屏幕坐标。
 - `width` / `height`：画布世界坐标下的节点尺寸。
@@ -102,6 +102,7 @@ type CanvasNodeMetadata = {
 
 - 图片节点：`content` 是当前可展示的图片 URL，通常是 `blob:` URL；`storageKey` 指向本地图片 Blob；`naturalWidth/naturalHeight/bytes/mimeType` 保存原图信息。
 - 视频节点：`content` 是当前可播放的视频 URL，通常是 `blob:` URL；`storageKey` 指向本地视频 Blob；`bytes/mimeType` 保存文件信息。
+- 音频节点的 `content` 保存可播放地址，`storageKey` 可指向本地或云端媒体。已有音频结果按素材加载。没有结果的旧生成任务在打开画布时结束加载，节点位置和连线继续保留。
 - 文本节点：`content` 保存文本内容；`fontSize` 保存字体大小；`prompt/status/errorDetails` 保存生成状态。
 - 生成配置节点：`generationMode/model/size/count/inputOrder` 保存生成配置；`generationMode` 可选择文本、图片或视频；上游输入通过 `connections` 计算。
 - 图片组节点：根节点用 `isBatchRoot/batchChildIds/primaryImageId/imageBatchExpanded` 记录批量生成结果；子图节点用 `batchRootId` 指回根节点。

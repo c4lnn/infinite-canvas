@@ -24,10 +24,11 @@ func (UserSub2APIKey) TableName() string {
 	return "user_sub2api_keys"
 }
 
-// UserSub2APIState 用户级 Sub2API 同步版本号与四类能力默认 { keyId, model } 选择。
+// UserSub2APIState 用户级 Sub2API 同步版本号与持久化默认模型设置（含暂停能力的历史配置）。
 type UserSub2APIState struct {
 	UserID       string `json:"userId" gorm:"size:64;primaryKey"`
 	SyncRevision int64  `json:"syncRevision"`
+	ListRevision int64  `json:"listRevision"`
 	DefaultsJSON string `json:"-" gorm:"type:text"`
 	CreatedAt    string `json:"createdAt" gorm:"size:64"`
 	UpdatedAt    string `json:"updatedAt" gorm:"size:64"`
@@ -46,9 +47,6 @@ type Sub2APIDefaultItem struct {
 
 type Sub2APIDefaults struct {
 	Image Sub2APIDefaultItem `json:"image"`
-	Video Sub2APIDefaultItem `json:"video"`
-	Text  Sub2APIDefaultItem `json:"text"`
-	Audio Sub2APIDefaultItem `json:"audio"`
 }
 
 // Sub2APIKeyView 返回给浏览器的脱敏 API Key 元数据与模型同步状态。
@@ -64,7 +62,7 @@ type Sub2APIKeyView struct {
 	Available      bool     `json:"available"`
 	Enabled        bool     `json:"enabled"`
 	Models         []string `json:"models"`
-	AudioModels    []string `json:"audioModels"`
+	ImageModels    []string `json:"imageModels"`
 	LastSyncedAt   string   `json:"lastSyncedAt"`
 	SyncStale      bool     `json:"syncStale"`
 	SyncError      string   `json:"syncError,omitempty"`

@@ -10,7 +10,7 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/http"
-	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,6 +20,8 @@ import (
 
 const userModelChannelHeader = "X-User-Model-Channel-ID"
 const sub2APIKeyIDHeader = "X-Sub2API-Key-ID"
+
+const textGenerationPaused = "独立 AI 文本生成已暂停"
 
 func isSub2APIChannel(channel model.ModelChannel) bool {
 	return strings.HasPrefix(strings.TrimSpace(channel.ID), "sub2api-key:")
@@ -32,9 +34,9 @@ func isTrustedChannelTargetURL(channel model.ModelChannel, targetURL string) boo
 	return service.IsSub2APIGatewayURL(targetURL)
 }
 
-func selectAIRequestChannelWithKey(user model.AuthUser, modelName string, channelID string, userChannelID string, sub2apiKeyHeader string, endpoint string) (model.ModelChannel, string, int64, error) {
+func selectAIRequestChannelWithKey(user model.AuthUser, modelName string, channelID string, userChannelID string, sub2apiKeyHeader string) (model.ModelChannel, string, int64, error) {
 	keyRef := firstNonEmpty(strings.TrimSpace(sub2apiKeyHeader), strings.TrimSpace(userChannelID), strings.TrimSpace(channelID))
-	channel, keyID, err := service.SelectUserSub2APIChannel(user.ID, keyRef, modelName, endpoint)
+	channel, keyID, err := service.SelectUserSub2APIChannel(user.ID, keyRef, modelName)
 	if err != nil {
 		return model.ModelChannel{}, "", 0, err
 	}
@@ -75,8 +77,8 @@ func AIResponses(w http.ResponseWriter, r *http.Request) {
 	proxyAIRequest(w, r, "/responses")
 }
 
-func AIVideos(w http.ResponseWriter, r *http.Request) {
-	proxyAIVideoTaskRequest(w, r)
+func AIVideos(w http.ResponseWriter, _ *http.Request) {
+	FailWithStatus(w, http.StatusForbidden, "视频生成已暂停")
 }
 
 func AIVideo(w http.ResponseWriter, r *http.Request, id string) {
@@ -91,29 +93,13 @@ func AIVideo(w http.ResponseWriter, r *http.Request, id string) {
 }
 
 func AIVideoContent(w http.ResponseWriter, r *http.Request, id string) {
-	for _, adapter := range builtinAIProtocols {
-		if adapter.videoContent != nil && adapter.videoContent(w, r, id) {
-			return
-		}
+	if serveStoredVideoTaskContent(w, r, id) {
+		return
 	}
 	proxyAIGetRequest(w, r, "/videos/"+id+"/content")
 }
 
-func AIAudioSpeech(w http.ResponseWriter, r *http.Request) {
-	proxyAIRequest(w, r, "/audio/speech")
-}
-
-func AITTSVoices(w http.ResponseWriter, r *http.Request) {
-	modelName := strings.TrimSpace(r.URL.Query().Get("model"))
-	if modelName == "" {
-		Fail(w, "缺少模型名称")
-		return
-	}
-	proxyAIGetRequest(w, r, "/tts/voices?model="+url.QueryEscape(modelName))
-}
-
 func proxyAIGetRequest(w http.ResponseWriter, r *http.Request, path string) {
-	startedAt := time.Now()
 	user, ok := service.UserFromContext(r.Context())
 	if !ok {
 		Fail(w, "未登录或权限不足")
@@ -123,34 +109,25 @@ func proxyAIGetRequest(w http.ResponseWriter, r *http.Request, path string) {
 	if strings.TrimSpace(modelName) == "" {
 		modelName = "Agnes-Video-V2.0"
 	}
-	channel, _, _, err := selectAIRequestChannelWithKey(user, modelName, r.Header.Get("X-Model-Channel-ID"), r.Header.Get(userModelChannelHeader), r.Header.Get(sub2APIKeyIDHeader), path)
+	channel, _, _, err := selectAIRequestChannelWithKey(user, modelName, r.Header.Get("X-Model-Channel-ID"), r.Header.Get(userModelChannelHeader), r.Header.Get(sub2APIKeyIDHeader))
 	if err != nil {
 		log.Printf("AI proxy select channel failed: model=%s err=%v", modelName, err)
 		failAIChannelSelect(w, err, "AI 接口请求失败")
 		return
 	}
-	if strings.EqualFold(strings.TrimSpace(channel.Protocol), service.ModelChannelProtocolGrok2API) && strings.HasPrefix(path, "/tts/voices") {
-		serveGrokTTSVoices(w, r.Context(), channel)
-		return
-	}
+	proxyAIGetWithChannel(w, r, path, modelName, channel, user)
+}
+
+func proxyAIGetWithChannel(w http.ResponseWriter, r *http.Request, path, modelName string, channel model.ModelChannel, user model.AuthUser) {
+	startedAt := time.Now()
 	upstreamPath := resolveAIProxyPath(channel, modelName, path)
 	method := http.MethodGet
-	var request *http.Request
-	if service.IsMiniMaxChannel(channel) && service.IsMiniMaxTTSModelName(modelName) && strings.HasPrefix(path, "/tts/voices") {
-		method = http.MethodPost
-		upstreamPath = "/v1/get_voice"
-		request, err = http.NewRequest(method, resolveAIProxyURL(channel, modelName, upstreamPath), strings.NewReader(`{"voice_type":"system"}`))
-	} else {
-		request, err = http.NewRequest(method, resolveAIProxyURL(channel, modelName, upstreamPath), nil)
-	}
+	request, err := http.NewRequest(method, resolveAIProxyURL(channel, modelName, upstreamPath), nil)
 	if err != nil || !isTrustedChannelTargetURL(channel, request.URL.String()) {
 		Fail(w, "AI 接口请求失败")
 		return
 	}
 	service.SetModelChannelAuthHeader(request, channel)
-	if method == http.MethodPost {
-		request.Header.Set("Content-Type", "application/json")
-	}
 	copyAIResponse(w, request, channel, aiLogContext{StartedAt: startedAt, Endpoint: path, Method: method, Model: modelName, Channel: channel, UserID: user.ID, UserDisplayName: firstNonEmpty(user.DisplayName, user.Username), RequestBody: summarizeQueryParams(r.URL.Query())}, nil)
 }
 
@@ -167,24 +144,33 @@ func proxyAIRequest(w http.ResponseWriter, r *http.Request, path string) {
 		Fail(w, "未登录或权限不足")
 		return
 	}
-	channel, _, _, err := selectAIRequestChannelWithKey(user, modelName, r.Header.Get("X-Model-Channel-ID"), r.Header.Get(userModelChannelHeader), r.Header.Get(sub2APIKeyIDHeader), path)
+	imageModes := aiImageRequestModesFor(path, modelName, body)
+	if imageModes == 0 {
+		FailWithStatus(w, http.StatusForbidden, textGenerationPaused)
+		return
+	}
+	channel, _, _, err := selectAIRequestChannelWithKey(user, modelName, r.Header.Get("X-Model-Channel-ID"), r.Header.Get(userModelChannelHeader), r.Header.Get(sub2APIKeyIDHeader))
 	if err != nil {
 		log.Printf("AI proxy select channel failed: model=%s err=%v", modelName, err)
 		failAIChannelSelect(w, err, "AI 接口请求失败")
+		return
+	}
+	if !imageModes.allowsChannel(channel, path, modelName, body) {
+		FailWithStatus(w, http.StatusForbidden, textGenerationPaused)
 		return
 	}
 	if serveParameterTranslation(w, r, body, path, channel, user, startedAt) {
 		return
 	}
 	upstreamPath := resolveAIProxyPath(channel, modelName, path)
-	prepared, _, err := prepareAIProtocolRequest(aiProtocolRequest{
+	prepared, err := prepareAIProtocolRequest(aiProtocolRequest{
 		mode: aiProtocolProxyRequest, body: body, contentType: contentType, modelName: modelName,
 		channel: channel, endpoint: path, path: upstreamPath,
 	})
 	if err != nil {
 		log.Printf("AI proxy normalize %s request failed: model=%s err=%v", prepared.failureLabel, modelName, err)
 		message := "AI 接口请求失败"
-		if prepared.failureLabel == "MiMo TTS" || prepared.failureLabel == "MiniMax TTS" || prepared.failureLabel == "AutoDL" || prepared.failureLabel == "Grok TTS" {
+		if prepared.failureLabel == "AutoDL" {
 			message = err.Error()
 		}
 		Fail(w, message)
@@ -223,6 +209,101 @@ func proxyAIRequest(w http.ResponseWriter, r *http.Request, path string) {
 		UserDisplayName: firstNonEmpty(user.DisplayName, user.Username),
 		RequestBody:     summarizeAIRequest(body, contentType),
 	}, nil)
+}
+
+type aiImageRequestModes uint8
+
+const (
+	compatibleImageRequest aiImageRequestModes = 1 << iota
+	geminiImageRequest
+)
+
+func (modes aiImageRequestModes) allowsChannel(channel model.ModelChannel, endpoint, modelName string, body []byte) bool {
+	if !service.IsGeminiChannel(channel) || endpoint == "/responses" {
+		return modes&compatibleImageRequest != 0
+	}
+	if endpoint == "/chat/completions" {
+		return modes&geminiImageRequest != 0
+	}
+	// Gemini maps the dedicated image paths to the shared generateContent action.
+	return chatImageRequestModes(modelName, body)&geminiImageRequest != 0
+}
+
+func requestsImageModality(modalities []string, imageModel bool) bool {
+	if modalities == nil {
+		return imageModel
+	}
+	return slices.ContainsFunc(modalities, func(modality string) bool { return strings.EqualFold(modality, "image") })
+}
+
+func chatImageRequestModes(modelName string, body []byte) aiImageRequestModes {
+	var payload struct {
+		Modalities       []string `json:"modalities"`
+		GenerationConfig struct {
+			ResponseModalities []string `json:"responseModalities"`
+		} `json:"generationConfig"`
+		NativeConfig struct {
+			ResponseModalities []string `json:"response_modalities"`
+		} `json:"generation_config"`
+	}
+	if json.Unmarshal(body, &payload) != nil {
+		return 0
+	}
+	var modes aiImageRequestModes
+	modalities := payload.GenerationConfig.ResponseModalities
+	if modalities == nil {
+		modalities = payload.NativeConfig.ResponseModalities
+	}
+	imageModel := payload.Modalities == nil && modalities == nil && service.IsSub2APIImageModel(modelName, "")
+	if requestsImageModality(payload.Modalities, imageModel) {
+		modes |= compatibleImageRequest
+	}
+	if requestsImageModality(modalities, imageModel) {
+		modes |= geminiImageRequest
+	}
+	return modes
+}
+
+func aiImageRequestModesFor(endpoint, modelName string, body []byte) aiImageRequestModes {
+	switch endpoint {
+	case "/chat/completions":
+		return chatImageRequestModes(modelName, body)
+	case "/responses":
+		if isResponsesImageRequest(modelName, body) {
+			return compatibleImageRequest
+		}
+		return 0
+	default:
+		return compatibleImageRequest | geminiImageRequest
+	}
+}
+
+func isResponsesImageRequest(modelName string, body []byte) bool {
+	type tool struct {
+		Type string `json:"type"`
+	}
+	var payload struct {
+		Tools      []tool          `json:"tools"`
+		ToolChoice json.RawMessage `json:"tool_choice"`
+	}
+	if json.Unmarshal(body, &payload) != nil {
+		return false
+	}
+	if len(payload.Tools) == 0 && len(payload.ToolChoice) == 0 {
+		return service.IsSub2APIImageModel(modelName, "")
+	}
+	var choice tool
+	if json.Unmarshal(payload.ToolChoice, &choice) == nil && choice.Type == "image_generation" {
+		return slices.ContainsFunc(payload.Tools, func(candidate tool) bool { return candidate.Type == "image_generation" })
+	}
+	if len(payload.Tools) != 1 || payload.Tools[0].Type != "image_generation" {
+		return false
+	}
+	if len(payload.ToolChoice) == 0 {
+		return true
+	}
+	var mode string
+	return json.Unmarshal(payload.ToolChoice, &mode) == nil && (mode == "auto" || mode == "required")
 }
 
 func geminiStreamRequested(body []byte) bool {
@@ -314,7 +395,7 @@ func saveAIProxyLog(context aiLogContext, status int, responseBody string, error
 		context.StartedAt = time.Now()
 	}
 	if service.IsGeminiChannel(context.Channel) {
-		if context.Endpoint == "/images/generations" || context.Endpoint == "/images/edits" || context.Endpoint == "/audio/speech" {
+		if context.Endpoint == "/images/generations" || context.Endpoint == "/images/edits" {
 			responseBody = "[redacted Gemini media response]"
 		} else if strings.TrimSpace(responseBody) != "" {
 			responseBody = summarizeAIRequest([]byte(responseBody), "application/json")
@@ -531,47 +612,4 @@ type aiError struct {
 
 func (err *aiError) Error() string {
 	return err.message
-}
-
-func serveGrokTTSVoices(w http.ResponseWriter, ctx context.Context, channel model.ModelChannel) {
-	preset := []map[string]any{
-		{"voice_id": "eve", "name": "Eve"},
-		{"voice_id": "ara", "name": "Ara"},
-		{"voice_id": "rex", "name": "Rex"},
-		{"voice_id": "sal", "name": "Sal"},
-		{"voice_id": "leo", "name": "Leo"},
-	}
-	seen := map[string]bool{"eve": true, "ara": true, "rex": true, "sal": true, "leo": true}
-	customURL := service.BuildModelChannelURL(channel, "/custom-voices")
-	if isTrustedChannelTargetURL(channel, customURL) {
-		if req, err := http.NewRequestWithContext(ctx, http.MethodGet, customURL, nil); err == nil {
-			service.SetModelChannelAuthHeader(req, channel)
-			if resp, doErr := service.HTTPClientForChannel(channel).Do(req); doErr == nil {
-				body, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
-				_ = resp.Body.Close()
-				if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-					var parsed struct {
-						Voices []map[string]any `json:"voices"`
-						Data   []map[string]any `json:"data"`
-					}
-					if json.Unmarshal(body, &parsed) == nil {
-						for _, item := range append(parsed.Voices, parsed.Data...) {
-							id := strings.TrimSpace(toStringSafe(item["voice_id"]))
-							if id == "" {
-								id = strings.TrimSpace(toStringSafe(item["id"]))
-							}
-							if id != "" && !seen[id] {
-								seen[id] = true
-								preset = append(preset, map[string]any{
-									"voice_id": id,
-									"name":     firstNonEmpty(strings.TrimSpace(toStringSafe(item["name"])), id),
-								})
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-	writeJSON(w, map[string]any{"voices": preset})
 }

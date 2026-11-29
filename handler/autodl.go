@@ -11,37 +11,13 @@ import (
 	"github.com/tigerowo/infinite-canvas/service"
 )
 
-func AutoDLWorkflows(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
-	var input struct {
-		BaseURL string `json:"baseUrl"`
-		WorkflowID string `json:"workflowId"`
-	}
-	if json.NewDecoder(r.Body).Decode(&input) != nil {
-		Fail(w, "AutoDL 工作流参数格式错误")
-		return
-	}
-	var result any
-	var err error
-	if strings.TrimSpace(input.WorkflowID) == "" {
-		result, err = service.AutoDLWorkflows(input.BaseURL)
-	} else {
-		result, err = service.AutoDLWorkflowDetail(input.BaseURL, input.WorkflowID)
-	}
-	if err != nil {
-		Fail(w, err.Error())
-		return
-	}
-	OK(w, result)
-}
-
 func prepareAutoDLRequest(input aiProtocolRequest) (aiProtocolRequest, bool, error) {
 	if !service.IsAutoDLChannel(input.channel) {
 		return input, false, nil
 	}
 	input.failureLabel = "AutoDL"
 	kind := service.AutoDLModelKind(input.modelName)
-	if input.endpoint != "/videos" && input.endpoint != "/audio/speech" || input.endpoint == "/videos" && kind != "video" || input.endpoint == "/audio/speech" && kind != "audio" {
+	if input.endpoint != "/videos" || kind != "video" {
 		return input, true, errors.New("该 AutoDL 工作流不支持当前生成接口")
 	}
 	payload := map[string]any{}
@@ -55,7 +31,7 @@ func prepareAutoDLRequest(input aiProtocolRequest) (aiProtocolRequest, bool, err
 }
 
 func transformAutoDLVideoResponse(payload []byte) []byte {
-	result, err := service.ReadAutoDLTask(payload, "video")
+	result, err := service.ReadAutoDLTask(payload)
 	output := map[string]any{"id": result.ID, "task_id": result.ID, "status": result.Status, "progress": 0}
 	if err != nil {
 		output["status"], output["error"] = "failed", map[string]string{"message": err.Error()}
@@ -66,25 +42,14 @@ func transformAutoDLVideoResponse(payload []byte) []byte {
 	return encoded
 }
 
-func copyAutoDLResponse(w http.ResponseWriter, response *http.Response, request *http.Request, channel model.ModelChannel, logContext aiLogContext, onFailure func()) bool {
+func copyAutoDLResponse(w http.ResponseWriter, response *http.Response, _ *http.Request, channel model.ModelChannel, logContext aiLogContext, onFailure func()) bool {
 	if !service.IsAutoDLChannel(channel) {
 		return false
 	}
-	if logContext.Endpoint != "/audio/speech" && !strings.HasPrefix(logContext.Endpoint, "/videos/") {
+	if !strings.HasPrefix(logContext.Endpoint, "/videos/") {
 		return false
 	}
 	payload, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
-	if err == nil && logContext.Endpoint != "/audio/speech" {
-		w.Header().Set("Content-Type", "application/json")
-		encoded := transformAutoDLVideoResponse(payload)
-		_, _ = w.Write(encoded)
-		saveAIProxyLog(logContext, response.StatusCode, string(encoded), "")
-		return true
-	}
-	var result service.AutoDLTaskResult
-	if err == nil {
-		result, err = service.WaitAutoDLAudio(request.Context(), channel, payload)
-	}
 	if err != nil {
 		if onFailure != nil {
 			onFailure()
@@ -93,7 +58,7 @@ func copyAutoDLResponse(w http.ResponseWriter, response *http.Response, request 
 		Fail(w, err.Error())
 		return true
 	}
-	encoded, _ := json.Marshal(map[string]string{"provider": "autodl", "audio_url": result.URL, "mime_type": result.MimeType})
+	encoded := transformAutoDLVideoResponse(payload)
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(encoded)
 	saveAIProxyLog(logContext, response.StatusCode, string(encoded), "")

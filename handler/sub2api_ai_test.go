@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -56,7 +55,6 @@ func TestSub2APIGatewayProxyAndIsolation(t *testing.T) {
 	var (
 		seenGatewayPath string
 		seenGatewayAuth string
-		seenGatewayBody map[string]any
 	)
 
 	adminServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -90,15 +88,6 @@ func TestSub2APIGatewayProxyAndIsolation(t *testing.T) {
 		}
 		seenGatewayPath = r.URL.Path
 		seenGatewayAuth = auth
-		rawBody, _ := io.ReadAll(r.Body)
-		seenGatewayBody = nil
-		_ = json.Unmarshal(rawBody, &seenGatewayBody)
-
-		if r.URL.Path == "/v1/tts" {
-			w.Header().Set("Content-Type", "audio/mpeg")
-			_, _ = w.Write([]byte("GROK_MP3_BYTES"))
-			return
-		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"data":[{"url":"https://cdn.example.invalid/out.png"}]}`))
 	}))
@@ -191,31 +180,7 @@ func TestSub2APIGatewayProxyAndIsolation(t *testing.T) {
 		t.Fatalf("expected cross-user key 201 to return 403 without hitting gateway, got status=%d body=%s", crossUserRec.Code, crossUserRec.Body.String())
 	}
 
-	// 3. Grok 分组音频请求适配 POST /v1/tts，且无音频模型的 Key（201）拒绝音频调用
-	noAudioReq := httptest.NewRequest(http.MethodPost, "/api/v1/audio/speech", strings.NewReader(`{"model":"gpt-5.4","input":"hello"}`))
-	noAudioReq.Header.Set("Content-Type", "application/json")
-	noAudioReq.Header.Set(userModelChannelHeader, "sub2api-key:201")
-	noAudioReq = noAudioReq.WithContext(service.WithUser(noAudioReq.Context(), model.PublicUser(userA)))
-	noAudioRec := httptest.NewRecorder()
-	AIAudioSpeech(noAudioRec, noAudioReq)
-	if noAudioRec.Code == http.StatusOK || seenGatewayPath != "" {
-		t.Fatalf("expected non-audio model on key 201 to be rejected for /audio/speech: status=%d body=%s", noAudioRec.Code, noAudioRec.Body.String())
-	}
-
-	grokAudioReq := httptest.NewRequest(http.MethodPost, "/api/v1/audio/speech", strings.NewReader(`{"model":"grok-voice-latest","input":"你好世界","voice":"eve","response_format":"mp3","speed":1.1}`))
-	grokAudioReq.Header.Set("Content-Type", "application/json")
-	grokAudioReq.Header.Set(userModelChannelHeader, "sub2api-key:202")
-	grokAudioReq = grokAudioReq.WithContext(service.WithUser(grokAudioReq.Context(), model.PublicUser(userA)))
-	grokAudioRec := httptest.NewRecorder()
-	AIAudioSpeech(grokAudioRec, grokAudioReq)
-	if grokAudioRec.Code != http.StatusOK || grokAudioRec.Body.String() != "GROK_MP3_BYTES" {
-		t.Fatalf("expected Grok /v1/tts audio bytes, got status=%d body=%q", grokAudioRec.Code, grokAudioRec.Body.String())
-	}
-	if seenGatewayPath != "/v1/tts" || seenGatewayAuth != "Bearer "+key202Secret || seenGatewayBody["text"] != "你好世界" || seenGatewayBody["voice_id"] != "eve" {
-		t.Fatalf("unexpected Grok TTS upstream request: path=%q auth=%q body=%#v", seenGatewayPath, seenGatewayAuth, seenGatewayBody)
-	}
-
-	// 4. 下载外部媒体资源严禁附带 Sub2API API Key
+	// 3. 下载外部媒体资源严禁附带 Sub2API API Key
 	geminiKeyRecord := model.UserSub2APIKey{
 		UserID:         userA.ID,
 		KeyID:          204,

@@ -4,9 +4,9 @@ import { create } from "zustand";
 import { persist, type PersistStorage, type StorageValue } from "zustand/middleware";
 
 import { nanoid } from "nanoid";
-import { localForageStorage } from "@/lib/localforage-storage";
-import { cleanupUnusedImages, resolveImageUrl, uploadImage } from "@/services/image-storage";
-import { cleanupUnusedMedia, resolveMediaUrl } from "@/services/file-storage";
+import { localForageStorage, readScopedStorageValues, scopedUserStorageKey, waitForUserStoreReady } from "@/lib/localforage-storage";
+import { cleanupUnusedImages, collectImageStorageKeys, resolveImageUrl, uploadImage } from "@/services/image-storage";
+import { cleanupUnusedMedia, collectMediaStorageKeys, resolveMediaUrl } from "@/services/file-storage";
 import { fetchUserAssetData, syncUserAssetData } from "@/services/api/user-config";
 import { useUserStore } from "@/stores/use-user-store";
 
@@ -41,13 +41,49 @@ type AssetStore = {
     cleanupImages: (extra?: unknown, storageKeys?: ReadonlyMap<string, string>, ownerToken?: string) => void;
 };
 
-const ASSET_STORE_KEY = "infinite-canvas:asset_store";
+export const ASSET_STORE_KEY = "infinite-canvas:asset_store";
+const CANVAS_SCOPED_PREFIX = "infinite-canvas:canvas_store:";
+const ASSET_SCOPED_PREFIX = `${ASSET_STORE_KEY}:`;
+let assetAccountRevision = 0;
+let activeAssetAccountId = "";
+let hydratedLocalAccountId = "";
 let activeAssetSyncToken = "";
 let accountAssetSyncEnabled = false;
 let isHydratingAccountAssets = false;
 let syncTimer: number | null = null;
+let activeAssetHydration: {
+    revision: number;
+    accountId: string;
+    token: string;
+    promise: Promise<StorageValue<AssetStore> | null>;
+} | null = null;
 
 type AssetSnapshot = { assets: Asset[] };
+
+function isActiveAssetSession(revision: number, accountId: string, token: string) {
+    const current = useUserStore.getState();
+    return (
+        revision === assetAccountRevision &&
+        Boolean(accountId) &&
+        Boolean(token) &&
+        current.user?.id === accountId &&
+        current.token === token
+    );
+}
+
+function resetAssetAccountState() {
+    assetAccountRevision += 1;
+    activeAssetAccountId = "";
+    hydratedLocalAccountId = "";
+    activeAssetSyncToken = "";
+    accountAssetSyncEnabled = false;
+    isHydratingAccountAssets = false;
+    activeAssetHydration = null;
+    if (syncTimer) {
+        window.clearTimeout(syncTimer);
+        syncTimer = null;
+    }
+}
 
 async function resolveStoredAsset(asset: Asset): Promise<Asset> {
     if (asset.kind === "video" && asset.data.storageKey) return { ...asset, data: { ...asset.data, url: await resolveMediaUrl(asset.data.storageKey, asset.data.url) } };
@@ -65,15 +101,58 @@ async function resolveStoredAsset(asset: Asset): Promise<Asset> {
 }
 
 const assetStorage: PersistStorage<AssetStore> = {
-    getItem: async (name) => {
-        const value = await localForageStorage.getItem(name);
-        if (!value) return null;
-        const parsed = JSON.parse(value) as StorageValue<AssetStore>;
-        parsed.state.assets = await Promise.all(parsed.state.assets.map(resolveStoredAsset));
-        return parsed;
+    getItem: async () => {
+        await waitForUserStoreReady();
+        const userState = useUserStore.getState();
+        const accountId = userState.user?.id || "";
+        const token = userState.token;
+        const revision = assetAccountRevision;
+        const storageKey = scopedUserStorageKey(ASSET_STORE_KEY, accountId);
+        if (!storageKey || !token) return null;
+
+        if (
+            activeAssetHydration &&
+            activeAssetHydration.revision === revision &&
+            activeAssetHydration.accountId === accountId &&
+            activeAssetHydration.token === token
+        ) {
+            return activeAssetHydration.promise;
+        }
+
+        const promise = (async (): Promise<StorageValue<AssetStore> | null> => {
+            const value = await localForageStorage.getItem(storageKey);
+            if (!isActiveAssetSession(revision, accountId, token)) return null;
+            if (!value) {
+                hydratedLocalAccountId = accountId;
+                return { state: { assets: [] as Asset[] }, version: 0 } as StorageValue<AssetStore>;
+            }
+            const parsed = JSON.parse(value) as StorageValue<AssetStore>;
+            const assets = await Promise.all((Array.isArray(parsed?.state?.assets) ? parsed.state.assets : []).map(resolveStoredAsset));
+            if (!isActiveAssetSession(revision, accountId, token)) return null;
+            hydratedLocalAccountId = accountId;
+            return { state: { assets }, version: parsed?.version ?? 0 } as StorageValue<AssetStore>;
+        })();
+
+        activeAssetHydration = { revision, accountId, token, promise };
+        try {
+            return await promise;
+        } finally {
+            if (activeAssetHydration?.promise === promise) {
+                activeAssetHydration = null;
+            }
+        }
     },
-    setItem: (name, value) => localForageStorage.setItem(name, JSON.stringify(value)),
-    removeItem: (name) => localForageStorage.removeItem(name),
+    setItem: (_name, value) => {
+        const userState = useUserStore.getState();
+        const accountId = userState.user?.id || "";
+        const storageKey = scopedUserStorageKey(ASSET_STORE_KEY, accountId);
+        if (!storageKey || !userState.token || hydratedLocalAccountId !== accountId) return Promise.resolve();
+        return localForageStorage.setItem(storageKey, JSON.stringify(value));
+    },
+    removeItem: () => {
+        const storageKey = scopedUserStorageKey(ASSET_STORE_KEY, useUserStore.getState().user?.id);
+        return storageKey ? localForageStorage.removeItem(storageKey) : Promise.resolve();
+    },
 };
 
 export const useAssetStore = create<AssetStore>()(
@@ -97,24 +176,31 @@ export const useAssetStore = create<AssetStore>()(
                 set((state) => {
                     const deletedAsset = state.assets.find((asset) => asset.id === id);
                     const assets = state.assets.filter((asset) => asset.id !== id);
+                    const userState = useUserStore.getState();
+                    const ownerToken = userState.token;
+                    const ownerAccountId = userState.user?.id || "";
+                    const revision = assetAccountRevision;
 
                     if (deletedAsset && deletedAsset.kind !== "text" && deletedAsset.data.storageKey) {
                         const key = deletedAsset.data.storageKey;
                         window.setTimeout(async () => {
+                            if (revision !== assetAccountRevision || useUserStore.getState().token !== ownerToken || useUserStore.getState().user?.id !== ownerAccountId) {
+                                return;
+                            }
                             const { useCanvasStore } = await import("@/app/(user)/canvas/stores/use-canvas-store");
                             const usedKeys = new Set<string>();
-                            // 收集其余资产的 storageKey
                             assets.forEach((a) => {
                                 if (a.kind !== "text" && a.data.storageKey) usedKeys.add(a.data.storageKey);
                             });
-                            // 收集画布中引用的 storageKey
                             const projects = useCanvasStore.getState().projects;
-                            const { collectImageStorageKeys } = await import("@/services/image-storage");
-                            const { collectMediaStorageKeys } = await import("@/services/file-storage");
                             collectImageStorageKeys(projects, usedKeys);
                             collectMediaStorageKeys(projects, usedKeys);
 
-                            // 收集本地/云端生图历史与视频历史中的 storageKey，避免生成结果卡片失效
+                            // 保留同浏览器下其他账号本地缓存仍在引用的 storageKey，避免切号后物理删除误伤。
+                            const otherAccountRecords = await readScopedStorageValues([CANVAS_SCOPED_PREFIX, ASSET_SCOPED_PREFIX]);
+                            collectImageStorageKeys(otherAccountRecords, usedKeys);
+                            collectMediaStorageKeys(otherAccountRecords, usedKeys);
+
                             try {
                                 const localforage = (await import("localforage")).default;
                                 const imageLogStore = localforage.createInstance({ name: "infinite-canvas", storeName: "image_generation_logs" });
@@ -155,11 +241,13 @@ export const useAssetStore = create<AssetStore>()(
                                 console.error("Error iterating video_generation_logs", e);
                             }
 
-                            // 若全站没有其他地方再引用此 storageKey，则执行真正的物理删除
+                            if (revision !== assetAccountRevision || useUserStore.getState().token !== ownerToken || useUserStore.getState().user?.id !== ownerAccountId) {
+                                return;
+                            }
                             if (!usedKeys.has(key)) {
                                 if (key.startsWith("image:") || key.startsWith("server:")) {
                                     const { deleteStoredImages } = await import("@/services/image-storage");
-                                    await deleteStoredImages([key]);
+                                    await deleteStoredImages([key], ownerToken);
                                 }
                                 if (key.startsWith("file:") || key.startsWith("video:") || key.startsWith("server:")) {
                                     const { deleteStoredMedia } = await import("@/services/file-storage");
@@ -173,17 +261,31 @@ export const useAssetStore = create<AssetStore>()(
                     return { assets };
                 }),
             hydrateAccountAssets: async (token, syncEnabled = false) => {
-                if (!token) return;
+                const userState = useUserStore.getState();
+                const accountId = userState.user?.id || "";
+                const revision = assetAccountRevision;
+                if (!token || !accountId || userState.token !== token) return;
+
+                if (hydratedLocalAccountId !== accountId) {
+                    await useAssetStore.persist.rehydrate();
+                    if (!isActiveAssetSession(revision, accountId, token)) return;
+                }
+
+                activeAssetAccountId = accountId;
                 activeAssetSyncToken = token;
                 accountAssetSyncEnabled = syncEnabled;
                 isHydratingAccountAssets = true;
                 try {
                     const remote = await fetchUserAssetData<AssetSnapshot>(token);
+                    if (!isActiveAssetSession(revision, accountId, token)) return;
+
                     const remoteAssets = await Promise.all(
                         (Array.isArray(remote?.assets) ? remote.assets : []).map((asset) =>
                             asset.kind === "image" && asset.data.storageKey?.startsWith("image:") ? resolveStoredAsset(asset) : asset,
                         ),
                     );
+                    if (!isActiveAssetSession(revision, accountId, token)) return;
+
                     if (syncEnabled) {
                         set({ assets: remoteAssets });
                     } else {
@@ -193,14 +295,18 @@ export const useAssetStore = create<AssetStore>()(
                         }
                     }
                 } finally {
-                    isHydratingAccountAssets = false;
+                    if (revision === assetAccountRevision) {
+                        isHydratingAccountAssets = false;
+                    }
                 }
             },
             syncAccountAssets: async (token) => {
-                if (!token || !accountAssetSyncEnabled) return;
+                const userState = useUserStore.getState();
+                if (!token || !accountAssetSyncEnabled || userState.token !== token || !activeAssetAccountId || userState.user?.id !== activeAssetAccountId) return;
                 await syncUserAssetData(token, { assets: get().assets });
             },
             stopAccountAssetSync: () => {
+                activeAssetAccountId = "";
                 activeAssetSyncToken = "";
                 if (syncTimer) window.clearTimeout(syncTimer);
                 syncTimer = null;
@@ -208,6 +314,7 @@ export const useAssetStore = create<AssetStore>()(
             cleanupImages: (extra, storageKeys, ownerToken) => {
                 window.setTimeout(async () => {
                     const { useCanvasStore } = await import("@/app/(user)/canvas/stores/use-canvas-store");
+                    const otherAccountRecords = await readScopedStorageValues([CANVAS_SCOPED_PREFIX, ASSET_SCOPED_PREFIX]);
                     const logKeys: string[] = [];
                     try {
                         const localforage = (await import("localforage")).default;
@@ -243,8 +350,9 @@ export const useAssetStore = create<AssetStore>()(
                         console.error("Error gathering log keys in cleanupImages", e);
                     }
 
-                    await cleanupUnusedImages({ assets: get().assets, projects: useCanvasStore.getState().projects, extra, logKeys }, storageKeys, ownerToken);
-                    await cleanupUnusedMedia({ assets: get().assets, projects: useCanvasStore.getState().projects, extra, logKeys });
+                    const usedSnapshot = { assets: get().assets, projects: useCanvasStore.getState().projects, otherAccountRecords, extra, logKeys };
+                    await cleanupUnusedImages(usedSnapshot, storageKeys, ownerToken);
+                    await cleanupUnusedMedia(usedSnapshot);
                 }, 0);
             },
         }),
@@ -256,11 +364,26 @@ export const useAssetStore = create<AssetStore>()(
     ),
 );
 
+useUserStore.subscribe((state, prevState) => {
+    const prevUserId = prevState.user?.id || "";
+    const nextUserId = state.user?.id || "";
+    const loggedOut = Boolean(prevState.token && !state.token);
+    const switchedUser = prevUserId !== nextUserId;
+    if (!loggedOut && !switchedUser) return;
+    resetAssetAccountState();
+    useAssetStore.setState({ assets: [] });
+});
+
 function scheduleAssetSync(get: () => AssetStore) {
-    if (isHydratingAccountAssets || !activeAssetSyncToken || !accountAssetSyncEnabled || typeof window === "undefined") return;
+    if (isHydratingAccountAssets || !activeAssetSyncToken || !activeAssetAccountId || !accountAssetSyncEnabled || typeof window === "undefined") return;
+    const syncToken = activeAssetSyncToken;
+    const syncAccountId = activeAssetAccountId;
+    const revision = assetAccountRevision;
     if (syncTimer) window.clearTimeout(syncTimer);
     syncTimer = window.setTimeout(() => {
-        void get().syncAccountAssets(activeAssetSyncToken).catch(() => {});
+        syncTimer = null;
+        if (!isActiveAssetSession(revision, syncAccountId, syncToken)) return;
+        void get().syncAccountAssets(syncToken).catch(() => {});
     }, 600);
 }
 

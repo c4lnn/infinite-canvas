@@ -4,37 +4,14 @@ import { Alert, App, Button, Checkbox, Form, Input, Modal, Radio, Select, Switch
 import { ExternalLink, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 
-import { GrokTtsVoiceSelect } from "@/components/grok-tts-voice-select";
-import { MiniMaxTtsVoiceSelect } from "@/components/minimax-tts-voice-select";
-import { audioFormatOptions, audioVoiceOptions, glmTtsFormatOptions, glmTtsVoiceOptions, isGlmTtsModel, normalizeAudioSpeedValue, normalizeGlmTtsFormat, normalizeGlmTtsSpeed, normalizeGlmTtsVoice } from "@/lib/audio-generation";
-import { grokTtsFormatOptions, grokTtsLanguageOptions, isGrok2APITtsConfig, normalizeGrokTtsFormat, normalizeGrokTtsLanguage, normalizeGrokTtsSpeed } from "@/lib/grok-tts";
-import { isGeminiConfig, isGeminiTtsModel } from "@/lib/gemini";
-import { geminiTtsVoiceOptions, normalizeGeminiTtsVoice } from "@/lib/gemini-tts";
-import { isMiniMaxTtsConfig, miniMaxTtsFormatOptions, normalizeMiniMaxTtsFormat, normalizeMiniMaxTtsSpeed, normalizeMiniMaxTtsVoice } from "@/lib/minimax-tts";
-import { miniMaxTtsVoiceOptions } from "@/lib/minimax-tts-voices";
-import { isMimoPresetTtsModel, isMimoTtsModel, isMimoVoiceCloneModel, isMimoVoiceDesignModel, mimoTtsFormatOptions, mimoTtsVoiceOptions } from "@/lib/mimo-tts";
-import { enableSub2APIKeys, fetchSub2APIKeys, formatSub2APIChannelId, refreshSub2APIKeyModels, saveSub2APIDefaults, sub2APIKeyDisplayLabel, type Sub2APIDefaultItem, type Sub2APIDefaults, type Sub2APIKeyView, type Sub2APIKeysPayload } from "@/services/api/sub2api";
+import { enableSub2APIKeys, fetchSub2APIKeys, refreshSub2APIKeyModels, saveSub2APIDefaults, sub2APIKeyDisplayLabel, type Sub2APIDefaultItem, type Sub2APIKeyView, type Sub2APIKeysPayload } from "@/services/api/sub2api";
 import { fetchUserConfig, measureUserStorageProvider, syncUserModelConfig, syncUserStorageProvider } from "@/services/api/user-config";
 import { clearStorageConfigCache as clearFileStorageCache } from "@/services/file-storage";
 import { clearStorageConfigCache as clearImageStorageCache, defaultUserStorageProvider, defaultUserWebDAVStorageProvider, loadStorageConfig, loadUserS3StorageProvider, loadUserWebDAVStorageProvider, saveUserStorageProvider, saveUserWebDAVStorageProvider, type UserStorageProvider } from "@/services/image-storage";
-import { channelProtocolForConfig, filterModelsByCapability, useConfigStore, type AiConfig, type ModelCapability } from "@/stores/use-config-store";
+import { useConfigStore } from "@/stores/use-config-store";
 import { useUserStore } from "@/stores/use-user-store";
 
-type CapabilityFieldKey = keyof Sub2APIDefaults;
-
-const capabilityRows: Array<{ key: CapabilityFieldKey; capability: ModelCapability; label: string; description: string }> = [
-    { key: "image", capability: "image", label: "默认生图", description: "画布生图与生图工作台默认使用" },
-    { key: "video", capability: "video", label: "默认视频", description: "画布视频节点与视频创作台默认使用" },
-    { key: "text", capability: "text", label: "默认文本", description: "提示词规划默认使用" },
-    { key: "audio", capability: "audio", label: "默认音频", description: "仅展示包含可用音频模型的 Key" },
-];
-
-const emptyDefaults: Sub2APIDefaults = {
-    image: { keyId: 0, model: "" },
-    video: { keyId: 0, model: "" },
-    text: { keyId: 0, model: "" },
-    audio: { keyId: 0, model: "" },
-};
+const emptyImageDefault: Sub2APIDefaultItem = { keyId: 0, model: "" };
 
 function upstreamStatusLabel(status: string) {
     switch (status) {
@@ -51,12 +28,6 @@ function upstreamStatusLabel(status: string) {
     }
 }
 
-function modelsForKeyCapability(key: Sub2APIKeyView, capability: ModelCapability) {
-    if (!key.enabled || !key.available) return [];
-    if (capability === "audio") return key.audioModels || [];
-    return filterModelsByCapability(key.models || [], capability, key.protocol || "openai");
-}
-
 export function AppConfigModal() {
     const { message } = App.useApp();
     const [loadingKeys, setLoadingKeys] = useState(false);
@@ -66,7 +37,7 @@ export function AppConfigModal() {
     const [keys, setKeys] = useState<Sub2APIKeyView[]>([]);
     const [listSyncError, setListSyncError] = useState("");
     const [checkedKeyIds, setCheckedKeyIds] = useState<number[]>([]);
-    const [draftDefaults, setDraftDefaults] = useState<Sub2APIDefaults>(emptyDefaults);
+    const [draftImageDefault, setDraftImageDefault] = useState(emptyImageDefault);
 
     const [remoteStorageSyncEnabled, setRemoteStorageSyncEnabled] = useState(false);
     const [remoteWebDAVStorageSyncEnabled, setRemoteWebDAVStorageSyncEnabled] = useState(false);
@@ -94,7 +65,7 @@ export function AppConfigModal() {
             setKeys(payload.keys || []);
             setListSyncError(payload.listSyncError || "");
             setCheckedKeyIds((payload.keys || []).filter((k) => k.enabled && k.available).map((k) => k.id));
-            setDraftDefaults(payload.defaults || emptyDefaults);
+            setDraftImageDefault(payload.defaults.image);
         },
         [applySub2APIPayload],
     );
@@ -114,7 +85,7 @@ export function AppConfigModal() {
             if (sub2apiState) {
                 setKeys(sub2apiState.keys || []);
                 setCheckedKeyIds((sub2apiState.keys || []).filter((k) => k.enabled && k.available).map((k) => k.id));
-                setDraftDefaults(sub2apiState.defaults || emptyDefaults);
+                setDraftImageDefault(sub2apiState.defaults.image);
             }
         } finally {
             setLoadingKeys(false);
@@ -126,7 +97,7 @@ export function AppConfigModal() {
         if (sub2apiState) {
             setKeys(sub2apiState.keys || []);
             setCheckedKeyIds((sub2apiState.keys || []).filter((k) => k.enabled && k.available).map((k) => k.id));
-            setDraftDefaults(sub2apiState.defaults || emptyDefaults);
+            setDraftImageDefault(sub2apiState.defaults.image);
         }
         void reloadSub2APIKeys();
     }, [isConfigOpen, token, user?.id]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -182,6 +153,9 @@ export function AppConfigModal() {
 
     const enabledKeys = useMemo(() => keys.filter((k) => k.enabled && k.available), [keys]);
     const availableKeys = useMemo(() => keys.filter((k) => k.available), [keys]);
+    const imageKeys = enabledKeys.filter((key) => key.imageModels.length > 0);
+    const selectedImageKey = imageKeys.find((key) => key.id === draftImageDefault.keyId);
+    const selectableImageModels = selectedImageKey?.imageModels ?? [];
 
     const hasUnconfirmedKeyChanges = useMemo(() => {
         const currentEnabled = new Set(enabledKeys.map((k) => k.id));
@@ -227,46 +201,6 @@ export function AppConfigModal() {
         }
     };
 
-    const changeCapabilityKey = (field: CapabilityFieldKey, nextKeyId?: number) => {
-        const normalizedId = nextKeyId && nextKeyId > 0 ? nextKeyId : 0;
-        setDraftDefaults((prev) => ({
-            ...prev,
-            [field]: {
-                keyId: normalizedId,
-                model: "",
-                reselectRequired: false,
-                invalidReason: "",
-            },
-        }));
-    };
-
-    const changeCapabilityModel = (field: CapabilityFieldKey, nextModel?: string) => {
-        setDraftDefaults((prev) => ({
-            ...prev,
-            [field]: {
-                ...prev[field],
-                model: (nextModel || "").trim(),
-                reselectRequired: false,
-                invalidReason: "",
-            },
-        }));
-    };
-
-    const selectedAudioModel = draftDefaults.audio.model || config.audioModel;
-    const selectedAudioChannelId = formatSub2APIChannelId(draftDefaults.audio.keyId) || config.audioChannelId;
-    const audioConfig: AiConfig = {
-        ...config,
-        model: selectedAudioModel,
-        audioModel: selectedAudioModel,
-        audioChannelId: selectedAudioChannelId,
-        activeChannelId: selectedAudioChannelId,
-    };
-    const glmTts = isGlmTtsModel(selectedAudioModel);
-    const grokTts = isGrok2APITtsConfig(audioConfig, selectedAudioModel);
-    const geminiTts = isGeminiTtsModel(selectedAudioModel) && isGeminiConfig(audioConfig, selectedAudioModel);
-    const miniMaxTts = isMiniMaxTtsConfig(audioConfig, selectedAudioModel);
-    const officialMiniMaxTts = miniMaxTts && channelProtocolForConfig(audioConfig) === "minimax";
-
     const measureStorage = async (provider: UserStorageProvider) => {
         if (!token) return;
         setMeasuringStorageType(provider.type);
@@ -302,12 +236,9 @@ export function AppConfigModal() {
             message.warning("API Key 勾选变更尚未确认，请先点击「确认启用」");
             return;
         }
-        for (const row of capabilityRows) {
-            const item: Sub2APIDefaultItem = draftDefaults[row.key];
-            if (item.keyId > 0 && !item.model.trim()) {
-                message.warning(`请为「${row.label}」选择模型，或清空所选 API Key`);
-                return;
-            }
+        if (draftImageDefault.keyId > 0 && !selectableImageModels.includes(draftImageDefault.model)) {
+            message.warning("请选择当前 API Key 支持的生图模型，或清空所选 API Key");
+            return;
         }
         if (userStorage.enabled && userWebDAVStorage.enabled) {
             message.error("S3/R2 与 WebDAV 不能同时启用");
@@ -319,11 +250,22 @@ export function AppConfigModal() {
         }
         setSavingConfig(true);
         try {
-            const savedDefaultsPayload = await saveSub2APIDefaults(token, draftDefaults);
+            const { modelConfig: savedPreferences } = await fetchUserConfig(token);
+            const savedDefaultsPayload = await saveSub2APIDefaults(token, { image: draftImageDefault });
             hydrateFromPayload(savedDefaultsPayload);
 
             const latestConfig = useConfigStore.getState().config;
-            await syncUserModelConfig(token, { ...latestConfig, localChannels: [], apiKey: "", baseUrl: "" });
+            await syncUserModelConfig(token, {
+                ...latestConfig,
+                videoModel: savedPreferences?.videoModel ?? "",
+                videoChannelId: savedPreferences?.videoChannelId ?? "",
+                textModel: savedPreferences?.textModel ?? "",
+                textChannelId: savedPreferences?.textChannelId ?? "",
+                videoGenerateAudio: savedPreferences?.videoGenerateAudio ?? latestConfig.videoGenerateAudio,
+                localChannels: [],
+                apiKey: "",
+                baseUrl: "",
+            });
 
             const providers = {
                 ...(latestConfig.syncStorageConfig || remoteStorageSyncEnabled ? { s3: latestConfig.syncStorageConfig ? userStorage : { ...userStorage, enabled: false, endpoint: "", bucket: "", accessKeyId: "", secretAccessKey: "" } } : {}),
@@ -338,9 +280,8 @@ export function AppConfigModal() {
             clearImageStorageCache();
             clearFileStorageCache();
             setConfigDialogOpen(false);
-            const missingCore = !savedDefaultsPayload.defaults.image.model || !savedDefaultsPayload.defaults.video.model || !savedDefaultsPayload.defaults.text.model;
-            if (missingCore) {
-                message.warning("部分默认模型尚未设置，配置已保存");
+            if (!savedDefaultsPayload.defaults.image.model) {
+                message.warning("尚未设置默认生图模型，配置已保存");
             } else {
                 message.success(shouldPromptContinue ? "配置已保存，请继续刚才的请求" : "配置已保存");
             }
@@ -359,7 +300,7 @@ export function AppConfigModal() {
             title={
                 <div>
                     <div className="text-lg font-semibold">配置与用户偏好</div>
-                    <div className="mt-1 text-xs font-normal text-[var(--ant-color-text-secondary)]">管理同源 Sub2API API Key 启用集合、默认模型与画布创作偏好</div>
+                    <div className="mt-1 text-xs font-normal text-[var(--ant-color-text-secondary)]">管理 Sub2API API Key、默认生图模型与画布创作偏好</div>
                 </div>
             }
             open={isConfigOpen}
@@ -370,7 +311,7 @@ export function AppConfigModal() {
             footer={
                 <div className="flex flex-wrap items-center justify-end gap-2">
                     <Button onClick={() => setConfigDialogOpen(false)}>取消</Button>
-                    <Button type="primary" loading={savingConfig} onClick={() => void finishConfig()}>
+                    <Button type="primary" loading={savingConfig} disabled={busy && !savingConfig} onClick={() => void finishConfig()}>
                         保存配置
                     </Button>
                 </div>
@@ -438,11 +379,11 @@ export function AppConfigModal() {
                                                     {item.enabled ? (
                                                         <div className="mt-1 text-xs text-[var(--ant-color-text-secondary)]">
                                                             {item.syncStale ? (
-                                                                <span className="text-[var(--ant-color-warning)]">刷新失败（保留上次 {item.models.length} 个模型，尚未刷新）：{item.syncError}</span>
+                                                                <span className="text-[var(--ant-color-warning)]">刷新失败（保留上次 {item.imageModels.length} 个生图模型，尚未刷新）：{item.syncError}</span>
                                                             ) : item.syncError ? (
                                                                 <span className="text-[var(--ant-color-error)]">模型同步失败：{item.syncError}</span>
                                                             ) : item.lastSyncedAt ? (
-                                                                <span>已同步 {item.models.length} 个模型</span>
+                                                                <span>已同步 {item.imageModels.length} 个生图模型</span>
                                                             ) : (
                                                                 <span>等待拉取模型</span>
                                                             )}
@@ -474,65 +415,41 @@ export function AppConfigModal() {
                     ) : null}
                 </section>
 
-                {/* 第二阶段：四类能力默认 { keyId, model } 级联选择（宽屏双列对齐，窄屏单列堆叠） */}
                 <section className="space-y-3 rounded-xl border border-[var(--ant-color-border-secondary)] p-4">
-                    <div>
-                        <div className="text-sm font-semibold">2. 默认模型选择（先选 Key，再选模型）</div>
-                        <div className="mt-0.5 text-xs text-[var(--ant-color-text-secondary)]">每种能力独立绑定一把已启用 Key 及该 Key 下的可用模型；切换 Key 时自动清空旧模型。</div>
-                    </div>
+                    <div className="text-sm font-semibold">2. 默认生图</div>
+                    <div className="text-xs text-[var(--ant-color-text-secondary)]">画布生图与生图工作台默认使用。切换 Key 时清空旧模型。</div>
 
-                    <div className="space-y-3">
-                        {capabilityRows.map((row) => {
-                            const currentItem = draftDefaults[row.key] || { keyId: 0, model: "" };
-                            const keyCandidates = row.capability === "audio" ? enabledKeys.filter((k) => (k.audioModels || []).length > 0) : enabledKeys;
-                            const selectedKey = keyCandidates.find((k) => k.id === currentItem.keyId);
-                            const modelCandidates = selectedKey ? modelsForKeyCapability(selectedKey, row.capability) : [];
-                            return (
-                                <div key={row.key} className="rounded-lg border border-[var(--ant-color-border-secondary)] bg-[var(--ant-color-fill-quaternary)] p-3">
-                                    <div className="grid grid-cols-1 gap-2.5 md:grid-cols-[120px_minmax(0,1fr)_minmax(0,1fr)] md:items-center">
-                                        <div>
-                                            <div className="text-sm font-medium">{row.label}</div>
-                                            <div className="text-xs text-[var(--ant-color-text-secondary)]">{row.description}</div>
-                                        </div>
-                                        <Select
-                                            allowClear
-                                            showSearch
-                                            optionFilterProp="label"
-                                            value={selectedKey ? currentItem.keyId : undefined}
-                                            disabled={keyCandidates.length === 0}
-                                            placeholder={row.capability === "audio" && enabledKeys.length > 0 && keyCandidates.length === 0 ? "已启用 Key 均无可用音频模型" : enabledKeys.length === 0 ? "请先在上方确认启用 Key" : "选择 API Key"}
-                                            options={keyCandidates.map((k) => ({
-                                                value: k.id,
-                                                label: `${sub2APIKeyDisplayLabel(k)} (${modelsForKeyCapability(k, row.capability).length})`,
-                                            }))}
-                                            onChange={(value) => changeCapabilityKey(row.key, value)}
-                                        />
-                                        <Select
-                                            allowClear
-                                            showSearch
-                                            optionFilterProp="label"
-                                            value={currentItem.model || undefined}
-                                            disabled={!selectedKey || modelCandidates.length === 0}
-                                            placeholder={!selectedKey ? "请先选择左侧 API Key" : modelCandidates.length === 0 ? "该 Key 暂无此类可用模型" : "选择默认模型"}
-                                            options={modelCandidates.map((m) => ({
-                                                value: m,
-                                                label: m,
-                                            }))}
-                                            onChange={(value) => changeCapabilityModel(row.key, value)}
-                                        />
-                                    </div>
-                                    {currentItem.reselectRequired ? (
-                                        <div className="mt-2 text-xs text-[var(--ant-color-warning)]">
-                                            {currentItem.invalidReason || "原默认配置已失效，请重新选择有效的 API Key 与模型"}
-                                        </div>
-                                    ) : null}
-                                </div>
-                            );
-                        })}
+                    <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+                        <Select
+                            aria-label="默认生图 API Key"
+                            allowClear
+                            showSearch
+                            optionFilterProp="label"
+                            value={selectedImageKey?.id}
+                            disabled={busy || imageKeys.length === 0}
+                            placeholder={imageKeys.length === 0 ? "暂无支持生图的已启用 Key" : "选择 API Key"}
+                            options={imageKeys.map((key) => ({ value: key.id, label: `${sub2APIKeyDisplayLabel(key)} (${key.imageModels.length})` }))}
+                            onChange={(keyId) => setDraftImageDefault({ keyId: keyId ?? 0, model: "" })}
+                        />
+                        <Select
+                            aria-label="默认生图模型"
+                            allowClear
+                            showSearch
+                            optionFilterProp="label"
+                            value={draftImageDefault.model || undefined}
+                            disabled={busy || !selectedImageKey}
+                            placeholder={selectedImageKey ? "选择默认生图模型" : "请先选择 API Key"}
+                            options={selectableImageModels.map((model) => ({ value: model, label: model }))}
+                            onChange={(model) => setDraftImageDefault({ keyId: draftImageDefault.keyId, model: model ?? "" })}
+                        />
                     </div>
+                    {draftImageDefault.reselectRequired ? (
+                        <div className="text-xs text-[var(--ant-color-warning)]">
+                            {draftImageDefault.invalidReason || "原默认配置已失效，请重新选择有效的 API Key 与模型"}
+                        </div>
+                    ) : null}
                 </section>
 
-                {/* 画布与音频偏好 */}
                 <Form layout="vertical" requiredMark={false}>
                     <div className="grid gap-4 md:grid-cols-4">
                         <Form.Item label="画布默认生图张数" extra="新建画布生图和配置节点默认使用，单个节点仍可单独覆盖。" className="mb-4">
@@ -545,67 +462,6 @@ export function AppConfigModal() {
                                 onBlur={(event) => updateConfig("canvasImageCount", normalizeImageCount(event.target.value))}
                             />
                         </Form.Item>
-                        {geminiTts ? (
-                            <Form.Item label="默认 Gemini 音色" className="mb-4">
-                                <Select showSearch optionFilterProp="label" value={normalizeGeminiTtsVoice(config.geminiTtsVoice)} options={geminiTtsVoiceOptions} onChange={(value) => updateConfig("geminiTtsVoice", value)} />
-                            </Form.Item>
-                        ) : isMimoPresetTtsModel(selectedAudioModel) ? (
-                            <Form.Item label="默认 MiMo 音色" className="mb-4">
-                                <Select value={config.mimoTtsVoice} options={[...mimoTtsVoiceOptions]} onChange={(value) => updateConfig("mimoTtsVoice", value)} />
-                            </Form.Item>
-                        ) : isMimoVoiceDesignModel(selectedAudioModel) ? (
-                            <Form.Item label="默认音色描述" className="mb-4">
-                                <Input value={config.mimoVoiceDesignPrompt} placeholder="例如：年轻女性，声音清亮自然，有亲和力。" onChange={(event) => updateConfig("mimoVoiceDesignPrompt", event.target.value)} />
-                            </Form.Item>
-                        ) : isMimoTtsModel(selectedAudioModel) ? null : (
-                            <Form.Item label="默认音频声音" className="mb-4">
-                                {grokTts ? (
-                                    <GrokTtsVoiceSelect config={audioConfig} model={selectedAudioModel} value={config.grokTtsVoice} enabled={isConfigOpen && Boolean(selectedAudioModel)} onChange={(value) => updateConfig("grokTtsVoice", value)} />
-                                ) : officialMiniMaxTts ? (
-                                    <MiniMaxTtsVoiceSelect config={audioConfig} model={selectedAudioModel} value={normalizeMiniMaxTtsVoice(config.miniMaxTtsVoice)} enabled={isConfigOpen && Boolean(selectedAudioModel)} onChange={(value) => updateConfig("miniMaxTtsVoice", value)} />
-                                ) : (
-                                    <Select
-                                        showSearch={miniMaxTts}
-                                        optionFilterProp="label"
-                                        value={glmTts ? normalizeGlmTtsVoice(config.glmTtsVoice) : miniMaxTts ? normalizeMiniMaxTtsVoice(config.miniMaxTtsVoice) : config.audioVoice}
-                                        options={glmTts ? glmTtsVoiceOptions : miniMaxTts ? miniMaxTtsVoiceOptions : audioVoiceOptions}
-                                        onChange={(value) => updateConfig(glmTts ? "glmTtsVoice" : miniMaxTts ? "miniMaxTtsVoice" : "audioVoice", value)}
-                                    />
-                                )}
-                            </Form.Item>
-                        )}
-                        {grokTts ? (
-                            <Form.Item label="默认音频语言" className="mb-4">
-                                <Select value={normalizeGrokTtsLanguage(config.grokTtsLanguage)} options={grokTtsLanguageOptions} showSearch optionFilterProp="label" onChange={(value) => updateConfig("grokTtsLanguage", value)} />
-                            </Form.Item>
-                        ) : null}
-                        {!geminiTts ? (
-                            <Form.Item label="默认音频格式" className="mb-4">
-                                <Select
-                                    value={isMimoTtsModel(selectedAudioModel) ? config.mimoTtsFormat : glmTts ? normalizeGlmTtsFormat(config.glmTtsFormat) : miniMaxTts ? normalizeMiniMaxTtsFormat(config.miniMaxTtsFormat) : grokTts ? normalizeGrokTtsFormat(config.grokTtsFormat) : config.audioFormat}
-                                    options={isMimoTtsModel(selectedAudioModel) ? [...mimoTtsFormatOptions] : glmTts ? glmTtsFormatOptions : miniMaxTts ? miniMaxTtsFormatOptions : grokTts ? grokTtsFormatOptions : audioFormatOptions}
-                                    onChange={(value) => (isMimoTtsModel(selectedAudioModel) ? updateConfig("mimoTtsFormat", value) : updateConfig(glmTts ? "glmTtsFormat" : miniMaxTts ? "miniMaxTtsFormat" : grokTts ? "grokTtsFormat" : "audioFormat", value))}
-                                />
-                            </Form.Item>
-                        ) : null}
-                        {!geminiTts && !isMimoTtsModel(selectedAudioModel) ? (
-                            <Form.Item label="默认音频语速" className="mb-4">
-                                <Input
-                                    type="number"
-                                    min={glmTts || miniMaxTts ? 0.5 : grokTts ? 0.7 : 0.25}
-                                    max={glmTts || miniMaxTts ? 2 : grokTts ? 1.5 : 4}
-                                    step={0.05}
-                                    value={glmTts ? config.glmTtsSpeed : miniMaxTts ? config.miniMaxTtsSpeed : grokTts ? config.grokTtsSpeed : config.audioSpeed}
-                                    onChange={(event) => updateConfig(glmTts ? "glmTtsSpeed" : miniMaxTts ? "miniMaxTtsSpeed" : grokTts ? "grokTtsSpeed" : "audioSpeed", event.target.value)}
-                                    onBlur={(event) =>
-                                        updateConfig(
-                                            glmTts ? "glmTtsSpeed" : miniMaxTts ? "miniMaxTtsSpeed" : grokTts ? "grokTtsSpeed" : "audioSpeed",
-                                            glmTts ? normalizeGlmTtsSpeed(event.target.value) : miniMaxTts ? normalizeMiniMaxTtsSpeed(event.target.value) : grokTts ? normalizeGrokTtsSpeed(event.target.value) : normalizeAudioSpeedValue(event.target.value),
-                                        )
-                                    }
-                                />
-                            </Form.Item>
-                        ) : null}
                     </div>
 
                     <Form.Item label="已有内容的节点再次生成时" className="mb-4">
@@ -625,7 +481,6 @@ export function AppConfigModal() {
                         <FeatureSwitch title="流式传输" description="开启后请求追加 stream，支持读取中间输出。" checked={Boolean(config.streamImages)} onChange={(checked) => updateConfig("streamImages", checked ? "1" : "")} />
                         <FeatureSwitch title="返回 Base64 图片" description="开启后 Image API 请求追加 response_format: b64_json。" checked={Boolean(config.responseFormatB64Json)} onChange={(checked) => updateConfig("responseFormatB64Json", checked ? "1" : "")} />
                         <FeatureSwitch title="Codex CLI 兼容模式" description="开启后减少不兼容参数并追加防提示词改写前缀。" checked={Boolean(config.codexCli)} onChange={(checked) => updateConfig("codexCli", checked ? "1" : "")} />
-                        <FeatureSwitch title="视频音频生成" description="视频默认生成同步音频。" checked={config.videoGenerateAudio === "true"} onChange={(checked) => updateConfig("videoGenerateAudio", String(checked))} />
                     </div>
 
                     {allowUserStorageProvider ? (
@@ -692,12 +547,6 @@ export function AppConfigModal() {
                                 ) : null}
                             </section>
                         </>
-                    ) : null}
-
-                    {(!isMimoTtsModel(selectedAudioModel) || isMimoPresetTtsModel(selectedAudioModel) || isMimoVoiceCloneModel(selectedAudioModel)) && !glmTts && !grokTts && !miniMaxTts ? (
-                        <Form.Item label="默认音频指令" className="mb-4">
-                            <Input.TextArea rows={2} value={config.audioInstructions} placeholder="例如：自然、温暖、适合旁白。" onChange={(event) => updateConfig("audioInstructions", event.target.value)} />
-                        </Form.Item>
                     ) : null}
 
                     <Form.Item label="系统提示词" className="mb-0">

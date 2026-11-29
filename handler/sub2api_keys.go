@@ -96,11 +96,14 @@ func SaveSub2APIDefaults(w http.ResponseWriter, r *http.Request) {
 		FailWithStatus(w, http.StatusUnauthorized, "未登录或权限不足")
 		return
 	}
-	var defaults model.Sub2APIDefaults
-	if r.Body != nil {
-		_ = json.NewDecoder(r.Body).Decode(&defaults)
+	var request struct {
+		Image *model.Sub2APIDefaultItem `json:"image"`
 	}
-	payload, err := service.SaveSub2APIDefaults(user.ID, defaults)
+	if r.Body == nil || json.NewDecoder(r.Body).Decode(&request) != nil || request.Image == nil {
+		FailWithStatus(w, http.StatusBadRequest, "请提供生图默认配置")
+		return
+	}
+	payload, err := service.SaveSub2APIDefaults(user.ID, model.Sub2APIDefaults{Image: *request.Image})
 	if err != nil {
 		FailError(w, err)
 		return

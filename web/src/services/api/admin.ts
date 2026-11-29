@@ -1,6 +1,10 @@
 import { apiDelete, apiGet, apiPost, compactApiParams } from "@/services/api/request";
 import type { Prompt, PromptListResponse } from "@/services/api/prompts";
 
+export function checkAdminVersion(token: string) {
+    return apiGet<{ version: string; changelog: string }>("/api/admin/version-check", undefined, token);
+}
+
 export type AdminPromptCategory = {
     category: string;
     name: string;

@@ -54,6 +54,7 @@ func DeleteUserVideoTask(w http.ResponseWriter, r *http.Request, id string) {
 	OK(w, map[string]any{"deleted": true})
 }
 
+// Kept for re-enabling video generation. The public creation endpoint is paused.
 func proxyAIVideoTaskRequest(w http.ResponseWriter, r *http.Request) {
 	startedAt := time.Now()
 	body, contentType, modelName, err := readAIRequest(r)
@@ -82,7 +83,7 @@ func proxyAIVideoTaskRequest(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		r = r.WithContext(requestContext)
 	}
-	channel, userChannelID, sub2apiKeyID, err := selectAIRequestChannelWithKey(user, modelName, r.Header.Get("X-Model-Channel-ID"), r.Header.Get(userModelChannelHeader), r.Header.Get(sub2APIKeyIDHeader), "/videos")
+	channel, userChannelID, sub2apiKeyID, err := selectAIRequestChannelWithKey(user, modelName, r.Header.Get("X-Model-Channel-ID"), r.Header.Get(userModelChannelHeader), r.Header.Get(sub2APIKeyIDHeader))
 	if err != nil {
 		log.Printf("AI video select channel failed: model=%s err=%v", modelName, err)
 		failAIChannelSelect(w, err, "AI 接口请求失败")
@@ -225,26 +226,31 @@ func serveAIVideoTask(w http.ResponseWriter, r *http.Request, id string) bool {
 	return true
 }
 
-func serveGeminiVideoTaskContent(w http.ResponseWriter, r *http.Request, id string) bool {
+func serveStoredVideoTaskContent(w http.ResponseWriter, r *http.Request, id string) bool {
 	user, ok := service.UserFromContext(r.Context())
 	if !ok {
 		return false
 	}
 	task, found, err := service.GetUserVideoTask(user.ID, strings.TrimSpace(id))
-	if err != nil || !found {
+	if err != nil {
+		Fail(w, "视频内容下载失败")
+		return true
+	}
+	if !found {
 		return false
 	}
-	var channel model.ModelChannel
-	subKeyID := task.Sub2APIKeyID
-	if subKeyID <= 0 {
-		if parsedKeyID, ok := service.ParseSub2APIKeyChannelID(firstNonEmpty(task.UserChannelID, task.ChannelID)); ok && strings.HasPrefix(task.UserChannelID+task.ChannelID, "sub2api-key:") {
-			subKeyID = parsedKeyID
-		}
+	channel, err := decryptVideoTaskChannel(task)
+	if err != nil {
+		Fail(w, err.Error())
+		return true
 	}
-	channel, err = service.DecryptEnabledSub2APIKeyForTask(task.UserID, subKeyID)
 	translatedContent := task.ParameterTranslationSnapshot != "" && task.VideoURL == "" && service.IsCompletedVideoTaskStatus(task.Status)
-	if err != nil || (!service.IsGeminiChannel(channel) && !translatedContent) {
-		return false
+	if !service.IsGeminiChannel(channel) && !translatedContent {
+		if id == task.ID {
+			id = firstNonEmpty(task.UpstreamTaskID, task.UpstreamVideoID, id)
+		}
+		proxyAIGetWithChannel(w, r, "/videos/"+id+"/content", task.Model, channel, user)
+		return true
 	}
 	if !translatedContent && strings.TrimSpace(task.VideoURL) == "" {
 		Fail(w, "Gemini Veo 任务完成但没有返回视频地址")
@@ -284,14 +290,21 @@ func serveGeminiVideoTaskContent(w http.ResponseWriter, r *http.Request, id stri
 	return true
 }
 
-func pollVideoTaskFromUpstream(ctx context.Context, task model.VideoTask) (service.VideoTaskPollUpdate, error) {
-	var channel model.ModelChannel
-	var err error
-	subKeyID := task.Sub2APIKeyID
-	if subKeyID <= 0 && (strings.HasPrefix(task.UserChannelID, "sub2api-key:") || strings.HasPrefix(task.ChannelID, "sub2api-key:")) {
-		subKeyID, _ = service.ParseSub2APIKeyChannelID(firstNonEmpty(task.UserChannelID, task.ChannelID))
+func decryptVideoTaskChannel(task model.VideoTask) (model.ModelChannel, error) {
+	keyID := task.Sub2APIKeyID
+	for _, ref := range [...]string{task.UserChannelID, task.ChannelID} {
+		if keyID > 0 {
+			break
+		}
+		if strings.HasPrefix(ref, "sub2api-key:") {
+			keyID, _ = service.ParseSub2APIKeyChannelID(ref)
+		}
 	}
-	channel, err = service.DecryptEnabledSub2APIKeyForTask(task.UserID, subKeyID)
+	return service.DecryptEnabledSub2APIKeyForTask(task.UserID, keyID)
+}
+
+func pollVideoTaskFromUpstream(ctx context.Context, task model.VideoTask) (service.VideoTaskPollUpdate, error) {
+	channel, err := decryptVideoTaskChannel(task)
 	if err != nil {
 		return service.VideoTaskPollUpdate{
 			Status:      "failed",
@@ -394,7 +407,7 @@ func pollVideoTaskFromUpstream(ctx context.Context, task model.VideoTask) (servi
 }
 
 func normalizeVideoCreateBody(body []byte, contentType string, modelName string, channel model.ModelChannel, upstreamPath string) ([]byte, string, error) {
-	prepared, _, err := prepareAIProtocolRequest(aiProtocolRequest{
+	prepared, err := prepareAIProtocolRequest(aiProtocolRequest{
 		mode: aiProtocolVideoRequest, body: body, contentType: contentType, modelName: modelName,
 		channel: channel, endpoint: "/videos", path: upstreamPath,
 	})

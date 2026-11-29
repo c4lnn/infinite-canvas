@@ -17,12 +17,44 @@ type canvasProjectMetadata struct {
 	UpdatedAt string `json:"updatedAt"`
 }
 
+var legacyCanvasAgentFields = []string{
+	"chatSessions",
+	"activeChatId",
+	"agentConfig",
+	"agentPanel",
+	"pendingAgentRequest",
+	"autoTitlePending",
+}
+
+func stripLegacyCanvasAgentFields(raw json.RawMessage) (json.RawMessage, error) {
+	if len(raw) == 0 {
+		return nil, errors.New("画布项目数据无效")
+	}
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &payload); err != nil || payload == nil {
+		return nil, errors.New("画布项目数据无效")
+	}
+	for _, field := range legacyCanvasAgentFields {
+		delete(payload, field)
+	}
+	cleaned, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(cleaned), nil
+}
+
 func canvasProjectFromRaw(
 	userID string,
 	raw json.RawMessage,
 ) (model.CanvasProject, error) {
+	cleanedRaw, err := stripLegacyCanvasAgentFields(raw)
+	if err != nil {
+		return model.CanvasProject{}, err
+	}
+
 	var metadata canvasProjectMetadata
-	if len(raw) == 0 || json.Unmarshal(raw, &metadata) != nil {
+	if json.Unmarshal(cleanedRaw, &metadata) != nil {
 		return model.CanvasProject{}, errors.New("画布项目数据无效")
 	}
 
@@ -37,7 +69,7 @@ func canvasProjectFromRaw(
 	return model.CanvasProject{
 		UserID:      strings.TrimSpace(userID),
 		ID:          metadata.ID,
-		ProjectData: string(raw),
+		ProjectData: string(cleanedRaw),
 		CreatedAt:   metadata.CreatedAt,
 		UpdatedAt:   metadata.UpdatedAt,
 	}, nil
@@ -48,12 +80,15 @@ func canvasProjectData(
 ) []json.RawMessage {
 	result := make([]json.RawMessage, 0, len(projects))
 	for _, project := range projects {
-		if strings.TrimSpace(project.ProjectData) != "" {
-			result = append(
-				result,
-				json.RawMessage(project.ProjectData),
-			)
+		if strings.TrimSpace(project.ProjectData) == "" {
+			continue
 		}
+		cleaned, err := stripLegacyCanvasAgentFields(json.RawMessage(project.ProjectData))
+		if err != nil {
+			result = append(result, json.RawMessage(project.ProjectData))
+			continue
+		}
+		result = append(result, cleaned)
 	}
 	return result
 }
@@ -93,7 +128,11 @@ func SaveCurrentUserCanvasProject(
 	if saved.DeletedAt != "" {
 		return nil, errors.New("画布项目已删除")
 	}
-	return json.RawMessage(saved.ProjectData), nil
+	cleaned, err := stripLegacyCanvasAgentFields(json.RawMessage(saved.ProjectData))
+	if err != nil {
+		return json.RawMessage(saved.ProjectData), nil
+	}
+	return cleaned, nil
 }
 
 func SyncCurrentUserCanvasProjects(

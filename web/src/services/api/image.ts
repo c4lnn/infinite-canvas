@@ -1,46 +1,17 @@
-import axios from "axios";
 import { withBasePath } from "@/constant/env";
-import { executeParameterTranslation, findParameterTranslation, normalizeTranslationAspectRatio, translationBody, translationHeaders, type TranslationInput } from "./channel-parameter-translation";
-
-import { isMiniMaxChannel, miniMaxModels } from "@/lib/minimax-video";
 import { dataUrlToFile } from "@/lib/image-utils";
-import { isKIESeedreamLayerDecompositionModel } from "@/lib/kie-models";
-import { isMimoChannel, mimoModels } from "@/lib/mimo-tts";
-import { dataUrlToGeminiInlineData, geminiActionUrl, geminiDirectHeaders, geminiErrorMessage, isGeminiConfig, normalizeGeminiBaseUrl } from "@/lib/gemini";
+import { dataUrlToGeminiInlineData, isGeminiConfig } from "@/lib/gemini";
 import { autoSyncImage, imageToDataUrl, resolveImageUrl, type UploadedImage } from "@/services/image-storage";
-import { buildApiUrl, channelIdForActiveModel, channelProtocolForConfig, directAIProviderForConfig, localChannelForActiveModel, type AiConfig } from "@/stores/use-config-store";
+import { channelIdForActiveModel, channelProtocolForConfig, type AiConfig } from "@/stores/use-config-store";
 import { useUserStore } from "@/stores/use-user-store";
-import { fetchAutoDLWorkflows } from "./autodl";
 import type { ReferenceImage } from "@/types/image";
-import { nanoid } from "nanoid";
 
-export type ChatCompletionMessage = {
-    role: "system" | "user" | "assistant";
-    content: string | Array<{ type: "text"; text: string } | { type: "image_url"; image_url: { url: string } }>;
-};
+function requireGenerationToken() {
+    const token = useUserStore.getState().token;
+    if (!token) throw new Error("请先登录后再使用生成服务");
+    return token;
+}
 
-type ImageApiResponse = {
-    data?: Array<Record<string, unknown>>;
-    error?: { message?: string };
-    code?: number;
-    msg?: string;
-};
-
-type ResponsesApiResponse = {
-    output?: Array<Record<string, unknown>>;
-    error?: { message?: string };
-    code?: number;
-    msg?: string;
-};
-
-type ChatImagesApiResponse = {
-    choices?: Array<{ message?: { images?: Array<{ image_url?: { url?: string } }> } }>;
-    error?: { message?: string };
-    code?: number;
-    msg?: string;
-};
-
-type GeneratedImage = { id: string; dataUrl: string; seed?: number } & Partial<UploadedImage>;
 export type CanvasImageTask = {
     id: string;
     parent_task_id?: string;
@@ -74,11 +45,6 @@ export type CanvasImageTask = {
 };
 export type CanvasImageTaskOptions = { nodeId?: string; source?: "canvas" | "image-workbench"; sourceId?: string; clientTaskId?: string; signal?: AbortSignal; onServerTask?: () => void };
 
-type ParsedImageResponse = {
-    images: GeneratedImage[];
-    responseBody: string;
-};
-
 export class ImageRequestError extends Error {
     detail?: string;
 
@@ -93,9 +59,7 @@ type ImageRequestParams = {
     n: number;
     quality: string;
     size?: string;
-    timeoutSeconds: number;
     streamPartialImages: number;
-    signal?: AbortSignal;
 };
 
 const QUALITY_BASE: Record<string, number> = {
@@ -110,8 +74,6 @@ const QUALITY_ALIASES: Record<string, string> = {
     "2k": "medium",
     "4k": "high",
 };
-const IMAGE_MIME = "image/png";
-const IMAGE_REQUEST_TIMEOUT_SECONDS = 600;
 const PROMPT_REWRITE_GUARD_PREFIX = "Use the following text as the complete prompt. Do not rewrite it:";
 
 function normalizeQuality(quality: string) {
@@ -170,7 +132,6 @@ function createImageRequestParams(config: AiConfig): ImageRequestParams {
         n: normalizeBoundedInteger(config.count, 1, 1, 15),
         quality,
         size: resolveRequestSize(quality, config.size),
-        timeoutSeconds: IMAGE_REQUEST_TIMEOUT_SECONDS,
         streamPartialImages: normalizeBoundedInteger(config.streamPartialImages, 1, 0, 3),
     };
 }
@@ -241,101 +202,6 @@ function assertImageReferencesSupported(model: string, references: ReferenceImag
     if (references.length && isZhipuImageModel(model)) throw new ImageRequestError("智谱 GLM-Image 和 CogView 仅支持文生图");
 }
 
-function normalizeBase64Image(value: string, fallbackMime: string) {
-    return value.startsWith("data:") ? value : `data:${fallbackMime};base64,${value}`;
-}
-
-function resolveImageDataUrl(item: Record<string, unknown>, mime: string) {
-    if (typeof item.b64_json === "string" && item.b64_json) {
-        return normalizeBase64Image(item.b64_json, mime);
-    }
-    if (typeof item.url === "string" && item.url) {
-        return item.url;
-    }
-    return null;
-}
-
-function parseImagePayload(payload: ImageApiResponse, mime: string): GeneratedImage[] {
-    if (typeof payload.code === "number" && payload.code !== 0) {
-        throw new ImageRequestError(payload.msg || "请求失败", payload);
-    }
-    const images =
-        payload.data
-            ?.map((item) => resolveImageDataUrl(item, mime))
-            .filter((value): value is string => Boolean(value))
-            .map((dataUrl) => ({ id: nanoid(), dataUrl })) || [];
-
-    if (images.length === 0) {
-        throw new ImageRequestError("接口没有返回图片", payload);
-    }
-
-    return images;
-}
-
-function parseChatImagesPayload(payload: ChatImagesApiResponse): GeneratedImage[] {
-    if (typeof payload.code === "number" && payload.code !== 0) throw new ImageRequestError(payload.msg || "请求失败", payload);
-    if (payload.error?.message) throw new ImageRequestError(payload.error.message, payload);
-    const images = payload.choices
-        ?.flatMap((choice) => choice.message?.images || [])
-        .map((item) => item.image_url?.url || "")
-        .filter(Boolean)
-        .map((dataUrl) => ({ id: nanoid(), dataUrl })) || [];
-    if (!images.length) throw new ImageRequestError("Chat Completions 没有返回图片", payload);
-    return images;
-}
-
-function getStringRecordValue(record: Record<string, unknown>, key: string) {
-    const value = record[key];
-    return typeof value === "string" && value.trim() ? value.trim() : "";
-}
-
-function collectResponsesImageStrings(value: unknown, depth = 0): string[] {
-    if (depth > 5 || value == null) return [];
-    if (typeof value === "string") return value.trim() ? [value.trim()] : [];
-    if (Array.isArray(value)) return value.flatMap((item) => collectResponsesImageStrings(item, depth + 1));
-    if (typeof value !== "object") return [];
-    const record = value as Record<string, unknown>;
-    return ["result", "b64_json", "base64", "image", "image_data", "data"].flatMap((key) => collectResponsesImageStrings(record[key], depth + 1));
-}
-
-function getResponsesImageResultBase64(result: unknown) {
-    return collectResponsesImageStrings(result)[0] || "";
-}
-
-function collectResponsesImageBase64(item: Record<string, unknown>) {
-    const values: string[] = [];
-    const result = getResponsesImageResultBase64(item.result);
-    if (result) values.push(result);
-    values.push(...collectResponsesImageStrings(item));
-    return Array.from(new Set(values));
-}
-
-function parseResponsesPayload(payload: ResponsesApiResponse, mime: string): GeneratedImage[] {
-    if (typeof payload.code === "number" && payload.code !== 0) {
-        throw new ImageRequestError(payload.msg || "请求失败", payload);
-    }
-    const images =
-        payload.output
-            ?.filter((item) => item.type === "image_generation_call")
-            .flatMap((item) => collectResponsesImageBase64(item))
-            .filter(Boolean)
-            .map((b64) => ({ id: nanoid(), dataUrl: normalizeBase64Image(b64, mime) })) || [];
-
-    if (images.length === 0) {
-        throw new ImageRequestError("Responses API 没有返回图片", payload);
-    }
-
-    return images;
-}
-
-function readAxiosError(error: unknown, fallback: string) {
-    if (axios.isAxiosError<{ error?: { message?: string }; msg?: string; code?: number }>(error)) {
-        const responseData = error.response?.data;
-        return responseData?.msg || responseData?.error?.message || (error.response?.status ? `${fallback}：${error.response.status}` : fallback);
-    }
-    return error instanceof Error ? error.message : fallback;
-}
-
 async function fetchErrorDetail(response: Response, fallback: string) {
     try {
         const text = await response.text();
@@ -361,157 +227,6 @@ function formatErrorDetail(detail: unknown) {
     }
 }
 
-function timeoutError(timeoutSeconds: number) {
-    return `请求超时：超过 ${timeoutSeconds} 秒仍未完成，请稍后重试。`;
-}
-
-async function withTimeout<T>(timeoutSeconds: number, externalSignal: AbortSignal | undefined, run: (signal: AbortSignal) => Promise<T>) {
-    const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), timeoutSeconds * 1000);
-    try {
-        return await run(externalSignal ? AbortSignal.any([controller.signal, externalSignal]) : controller.signal);
-    } catch (error) {
-        externalSignal?.throwIfAborted();
-        if (controller.signal.aborted) throw new Error(timeoutError(timeoutSeconds));
-        throw error;
-    } finally {
-        window.clearTimeout(timeoutId);
-    }
-}
-
-function isTransientStatus(status: number) {
-    return status === 429 || status === 502 || status === 503 || status === 504;
-}
-
-function retryDelay(attempt: number) {
-    return 700 * attempt;
-}
-
-async function requestWithTransientRetry(run: () => Promise<Response>, retries = 2) {
-    let lastError: unknown;
-    for (let attempt = 0; attempt <= retries; attempt += 1) {
-        try {
-            const response = await run();
-            if (!isTransientStatus(response.status) || attempt === retries) return response;
-            lastError = new Error(`上游接口临时不可用：${response.status}`);
-        } catch (error) {
-            if (error instanceof DOMException && error.name === "AbortError") throw error;
-            lastError = error;
-            if (attempt === retries) throw error;
-        }
-        await new Promise((resolve) => window.setTimeout(resolve, retryDelay(attempt + 1)));
-    }
-    throw lastError instanceof Error ? lastError : new Error("请求失败");
-}
-
-function parseServerSentEventBlock(block: string) {
-    const data = block
-        .split(/\r?\n/)
-        .filter((line) => line.startsWith("data:"))
-        .map((line) => line.slice(5).replace(/^ /, ""))
-        .join("\n")
-        .trim();
-    if (!data || data === "[DONE]") return null;
-    return JSON.parse(data) as Record<string, unknown>;
-}
-
-export async function readJsonServerSentEvents(response: Response, onEvent: (event: Record<string, unknown>) => void) {
-    if (!response.body) throw new ImageRequestError("接口未返回可读取的流式响应", `${response.status} ${response.statusText}`);
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    const events: Record<string, unknown>[] = [];
-
-    const processBlock = (block: string) => {
-        let event: Record<string, unknown> | null = null;
-        try {
-            event = parseServerSentEventBlock(block);
-        } catch (error) {
-            throw new ImageRequestError(error instanceof Error ? error.message : "流式响应解析失败", block);
-        }
-        if (!event) return;
-        events.push(event);
-        const error = event.error;
-        if (error && typeof error === "object" && !Array.isArray(error) && typeof (error as { message?: unknown }).message === "string") {
-            throw new ImageRequestError((error as { message: string }).message, event);
-        }
-        onEvent(event);
-    };
-
-    while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        let separatorIndex = buffer.search(/\r?\n\r?\n/);
-        while (separatorIndex >= 0) {
-            const separator = buffer.match(/\r?\n\r?\n/)?.[0] || "\n\n";
-            processBlock(buffer.slice(0, separatorIndex));
-            buffer = buffer.slice(separatorIndex + separator.length);
-            separatorIndex = buffer.search(/\r?\n\r?\n/);
-        }
-    }
-    buffer += decoder.decode();
-    if (buffer.trim()) processBlock(buffer);
-    return events;
-}
-
-export function isEventStreamResponse(response: Response) {
-    return response.headers.get("Content-Type")?.toLowerCase().includes("text/event-stream") ?? false;
-}
-
-async function parseImagesStreamResponse(response: Response, mime: string): Promise<GeneratedImage[]> {
-    const imageItems = new Map<string, Record<string, unknown>>();
-    let resultPayload: ImageApiResponse | null = null;
-    const events = await readJsonServerSentEvents(response, (event) => {
-        const object = typeof event.object === "string" ? event.object : "";
-        if (object === "image.generation.result" || object === "image.edit.result") {
-            resultPayload = event as ImageApiResponse;
-        }
-        if (resolveImageDataUrl(event, mime)) {
-            const imageIndex =
-                typeof event.image_index === "number" || typeof event.image_index === "string" ? String(event.image_index) : `event-${imageItems.size}`;
-            imageItems.set(imageIndex, event);
-        }
-    });
-    if (resultPayload) return parseImagePayload(resultPayload, mime);
-    if (imageItems.size) return parseImagePayload({ data: Array.from(imageItems.values()) }, mime);
-    throw new ImageRequestError("流式接口未返回最终图片数据", events);
-}
-
-async function parseResponsesStreamResponse(response: Response, mime: string): Promise<GeneratedImage[]> {
-    let completedPayload: ResponsesApiResponse | null = null;
-    const output: Record<string, unknown>[] = [];
-    const partialImages: string[] = [];
-    const events = await readJsonServerSentEvents(response, (event) => {
-        if (event.type === "response.image_generation_call.partial_image") {
-            const b64 = getStringRecordValue(event, "partial_image_b64");
-            if (b64) partialImages.push(b64);
-            return;
-        }
-        const responsePayload = event.response;
-        if (responsePayload && typeof responsePayload === "object" && !Array.isArray(responsePayload)) {
-            completedPayload = responsePayload as ResponsesApiResponse;
-        }
-        const item = event.item;
-        if (item && typeof item === "object" && !Array.isArray(item) && (item as Record<string, unknown>).type === "image_generation_call") {
-            output.push(item as Record<string, unknown>);
-        }
-    });
-    try {
-        return parseResponsesPayload(completedPayload || { output }, mime);
-    } catch (error) {
-        if (!partialImages.length) {
-            throw new ImageRequestError(error instanceof Error ? error.message : "Responses API 没有返回图片", {
-                completedPayload,
-                output,
-                events,
-            });
-        }
-        const lastPartialImage = partialImages[partialImages.length - 1];
-        return [{ id: nanoid(), dataUrl: normalizeBase64Image(lastPartialImage, mime) }];
-    }
-}
-
 function withSystemPrompt(config: AiConfig, prompt: string) {
     const systemPrompt = (config.systemPrompts.image || config.systemPrompt).trim();
     return systemPrompt ? `${systemPrompt}\n\n${prompt}` : prompt;
@@ -519,208 +234,6 @@ function withSystemPrompt(config: AiConfig, prompt: string) {
 
 function withPromptGuard(config: AiConfig, prompt: string) {
     return config.codexCli ? `${PROMPT_REWRITE_GUARD_PREFIX}\n${prompt}` : prompt;
-}
-
-function usesAccountProxy(config: AiConfig) {
-    const token = useUserStore.getState().token;
-    return config.channelMode === "remote" || (config.channelMode === "local" && Boolean(token));
-}
-
-export function aiApiUrl(config: AiConfig, path: string) {
-    if (usesAccountProxy(config)) return withBasePath(`/api/v1${path}`);
-    const channel = localChannelForActiveModel(config);
-    return buildApiUrl(channel?.baseUrl || config.baseUrl, path);
-}
-
-export function aiHeaders(config: AiConfig, contentType?: string) {
-    const token = useUserStore.getState().token;
-    if (config.channelMode === "remote" && !token) throw new Error("请先登录后再使用云端渠道");
-    if (config.channelMode === "remote") {
-        return {
-            Authorization: `Bearer ${token}`,
-            ...(channelIdForActiveModel(config) ? { "X-Model-Channel-ID": channelIdForActiveModel(config) } : {}),
-            ...(contentType ? { "Content-Type": contentType } : {}),
-        };
-    }
-    if (token) {
-        const userChannelId = channelIdForActiveModel(config);
-        return {
-            Authorization: `Bearer ${token}`,
-            ...(userChannelId ? { "X-User-Model-Channel-ID": userChannelId } : {}),
-            ...(contentType ? { "Content-Type": contentType } : {}),
-        };
-    }
-    if (isGeminiConfig(config)) return geminiDirectHeaders(config);
-    return {
-        Authorization: `Bearer ${localChannelForActiveModel(config)?.apiKey || config.apiKey}`,
-        ...(contentType ? { "Content-Type": contentType } : {}),
-    };
-}
-
-export function refreshRemoteUser(config: AiConfig) {
-    if (usesAccountProxy(config)) void useUserStore.getState().hydrateUser();
-}
-
-async function writeLocalAICallLog(config: AiConfig, endpoint: string, startedAt: number, status: number, timeoutSeconds: number, requestBody: string, responseBody: string, error: string) {
-    if (config.channelMode !== "local" || usesAccountProxy(config)) return;
-    const token = useUserStore.getState().token;
-    if (!token) return;
-    const channel = localChannelForActiveModel(config);
-    await fetch(withBasePath("/api/v1/ai-logs"), {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-        body: JSON.stringify({
-            endpoint,
-            method: "POST",
-            model: config.model,
-            channelId: channel?.id || config.activeChannelId || "",
-            channelName: channel?.name || "本地直连",
-            status,
-            durationMs: Date.now() - startedAt,
-            requestBody,
-            responseBody,
-            error,
-        }),
-    }).catch(() => { });
-}
-
-function stringifyLogPayload(value: unknown) {
-    if (typeof value === "string") return value;
-    try {
-        const cloned = JSON.parse(JSON.stringify(value)) as unknown;
-        redactLogImages(cloned);
-        return JSON.stringify(cloned, null, 2);
-    } catch {
-        return String(value || "");
-    }
-}
-
-function redactLogImages(value: unknown) {
-    if (!value || typeof value !== "object") return;
-    if (Array.isArray(value)) {
-        value.forEach(redactLogImages);
-        return;
-    }
-    const record = value as Record<string, unknown>;
-    for (const key of Object.keys(record)) {
-        const item = record[key];
-        if (typeof item === "string" && (item.startsWith("data:image/") || item.length > 2048 && looksLikeBase64(item))) {
-            record[key] = `[redacted image/string len=${item.length}]`;
-            continue;
-        }
-        redactLogImages(item);
-    }
-}
-
-function looksLikeBase64(value: string) {
-    return /^[A-Za-z0-9+/=]+$/.test(value.slice(0, 200));
-}
-
-function summarizeFormData(formData: FormData) {
-    const fields: Record<string, string[]> = {};
-    const files: Array<{ field: string; name: string; size: number; type: string }> = [];
-    formData.forEach((value, key) => {
-        if (value instanceof File) {
-            files.push({ field: key, name: value.name, size: value.size, type: value.type });
-            return;
-        }
-        fields[key] = [...(fields[key] || []), String(value)];
-    });
-    return { fields, files };
-}
-
-function summarizeGeneratedImages(images: GeneratedImage[], source: string) {
-    return stringifyLogPayload({
-        source,
-        imageCount: images.length,
-        images: images.map((image) => ({ id: image.id, dataUrl: image.dataUrl.startsWith("data:image/") ? `[redacted image len=${image.dataUrl.length}]` : image.dataUrl })),
-    });
-}
-
-function withSystemMessage(config: AiConfig, messages: ChatCompletionMessage[]) {
-    const systemPrompt = (config.systemPrompts.text || config.systemPrompt).trim();
-    return systemPrompt ? [{ role: "system" as const, content: systemPrompt }, ...messages] : messages;
-}
-
-async function requestImageGenerationSingle(config: AiConfig & { seedIndex?: number; seedCount?: number }, prompt: string, params: ImageRequestParams): Promise<GeneratedImage[]> {
-    const mime = IMAGE_MIME;
-
-    if (isGeminiConfig(config)) return requestGeminiImageSingle(config, prompt, [], params);
-
-    // 针对 Agnes 渠道文生图模型定制精简 Payload，避免传入官方文档未声明的 seed 参数。
-    if (isAgnesImageModel(config.model)) {
-        const body: Record<string, unknown> = {
-            model: config.model,
-            prompt: withPromptGuard(config, withSystemPrompt(config, prompt)),
-        };
-        applyAgnesImageSize(body, config, params);
-
-        return requestAndParseImages(
-            config,
-            "/images/generations",
-            body,
-            params.timeoutSeconds,
-            () =>
-                requestWithTransientRetry(() =>
-                    withTimeout(params.timeoutSeconds, params.signal, (signal) =>
-                        fetch(aiApiUrl(config, "/images/generations"), {
-                            method: "POST",
-                            headers: aiHeaders(config, "application/json"),
-                            body: JSON.stringify(body),
-                            signal,
-                        }),
-                    ),
-                ),
-            async (response) => {
-                if (config.streamImages && isEventStreamResponse(response)) {
-                    const images = await parseImagesStreamResponse(response, mime);
-                    return { images, responseBody: summarizeGeneratedImages(images, "event-stream") };
-                }
-                const payload = (await response.json()) as ImageApiResponse;
-                const images = parseImagePayload(payload, mime);
-                return { images, responseBody: stringifyLogPayload(payload) };
-            },
-        );
-    }
-
-    const body: Record<string, unknown> = {
-        model: config.model,
-        prompt: withPromptGuard(config, withSystemPrompt(config, prompt)),
-    };
-    applyImageGenerationParams(body, config, params);
-    applyImageGenerationOptions(body, config, params);
-
-    const directProvider = !usesAccountProxy(config) ? directAIProviderForConfig(config) : null;
-    if (directProvider) {
-        const { requestDirectImages } = await import("@/services/api/direct-ai");
-        return parseImagePayload(await requestDirectImages(config, directProvider, "/images/generations", body, params.timeoutSeconds, params.signal), mime);
-    }
-
-    return requestAndParseImages(
-        config,
-        "/images/generations",
-        body,
-        params.timeoutSeconds,
-        () =>
-            requestWithTransientRetry(() =>
-                withTimeout(params.timeoutSeconds, params.signal, (signal) =>
-                    fetch(aiApiUrl(config, "/images/generations"), {
-                        method: "POST",
-                        headers: aiHeaders(config, "application/json"),
-                        body: JSON.stringify(body),
-                        signal,
-                    }),
-                ),
-            ),
-        async (response) => {
-            if (config.streamImages && isEventStreamResponse(response)) {
-                const images = await parseImagesStreamResponse(response, mime);
-                return { images, responseBody: summarizeGeneratedImages(images, "event-stream") };
-            }
-            const payload = (await response.json()) as ImageApiResponse;
-            return { images: parseImagePayload(payload, mime), responseBody: stringifyLogPayload(payload) };
-        },
-    );
 }
 
 async function createGrokImageEditBody(config: AiConfig, prompt: string, references: ReferenceImage[], params: ImageRequestParams) {
@@ -737,88 +250,6 @@ async function createGrokImageEditBody(config: AiConfig, prompt: string, referen
         body.partial_images = params.streamPartialImages;
     }
     return body;
-}
-
-async function requestGrokImageEditSingle(config: AiConfig, prompt: string, references: ReferenceImage[], params: ImageRequestParams): Promise<GeneratedImage[]> {
-    const mime = IMAGE_MIME;
-    const body = await createGrokImageEditBody(config, prompt, references, params);
-    return requestAndParseImages(
-        config,
-        "/images/edits",
-        body,
-        params.timeoutSeconds,
-        () =>
-            requestWithTransientRetry(() =>
-                withTimeout(params.timeoutSeconds, params.signal, (signal) =>
-                    fetch(aiApiUrl(config, "/images/edits"), {
-                        method: "POST",
-                        headers: aiHeaders(config, "application/json"),
-                        body: JSON.stringify(body),
-                        signal,
-                    }),
-                ),
-            ),
-        async (response) => {
-            if (config.streamImages && isEventStreamResponse(response)) {
-                const images = await parseImagesStreamResponse(response, mime);
-                return { images, responseBody: summarizeGeneratedImages(images, "event-stream") };
-            }
-            const payload = (await response.json()) as ImageApiResponse;
-            return { images: parseImagePayload(payload, mime), responseBody: stringifyLogPayload(payload) };
-        },
-    );
-}
-
-async function requestImageEditSingle(config: AiConfig, prompt: string, references: ReferenceImage[], params: ImageRequestParams): Promise<GeneratedImage[]> {
-    if (isGeminiConfig(config)) return requestGeminiImageSingle(config, prompt, references, params);
-    if (isGrok2APIImageConfig(config)) return requestGrokImageEditSingle(config, prompt, references, params);
-
-    const mime = IMAGE_MIME;
-    const formData = new FormData();
-    formData.set("model", config.model);
-    formData.set("prompt", withPromptGuard(config, withSystemPrompt(config, prompt)));
-    if (params.n > 1) formData.set("n", String(params.n));
-    if (params.size) formData.set("size", params.size);
-    if (params.quality && !config.codexCli) formData.set("quality", params.quality);
-    if (config.responseFormatB64Json) formData.set("response_format", "b64_json");
-    if (config.streamImages) {
-        formData.set("stream", "true");
-        formData.set("partial_images", String(params.streamPartialImages));
-    }
-    const files = await Promise.all(references.map(async (image) => dataUrlToFile({ ...image, dataUrl: await imageToDataUrl(image) })));
-    files.forEach((file) => formData.append("image", file));
-
-    const directProvider = !usesAccountProxy(config) ? directAIProviderForConfig(config) : null;
-    if (directProvider) {
-        const { requestDirectImages } = await import("@/services/api/direct-ai");
-        return parseImagePayload(await requestDirectImages(config, directProvider, "/images/edits", formData, params.timeoutSeconds, params.signal), mime);
-    }
-
-    return requestAndParseImages(
-        config,
-        "/images/edits",
-        summarizeFormData(formData),
-        params.timeoutSeconds,
-        () =>
-            requestWithTransientRetry(() =>
-                withTimeout(params.timeoutSeconds, params.signal, (signal) =>
-                    fetch(aiApiUrl(config, "/images/edits"), {
-                        method: "POST",
-                        headers: aiHeaders(config),
-                        body: formData,
-                        signal,
-                    }),
-                ),
-            ),
-        async (response) => {
-            if (config.streamImages && isEventStreamResponse(response)) {
-                const images = await parseImagesStreamResponse(response, mime);
-                return { images, responseBody: summarizeGeneratedImages(images, "event-stream") };
-            }
-            const payload = (await response.json()) as ImageApiResponse;
-            return { images: parseImagePayload(payload, mime), responseBody: stringifyLogPayload(payload) };
-        },
-    );
 }
 
 function createResponsesImageTool(config: AiConfig, params: ImageRequestParams, isEdit: boolean) {
@@ -870,188 +301,20 @@ function createChatImageBody(config: AiConfig, prompt: string, inputImageDataUrl
     };
 }
 
-async function requestResponsesSingle(config: AiConfig, prompt: string, inputImageDataUrls: string[], params: ImageRequestParams): Promise<GeneratedImage[]> {
-    const mime = IMAGE_MIME;
-    const body: Record<string, unknown> = {
-        model: config.model,
-        input: createResponsesInput(config, withSystemPrompt(config, prompt), inputImageDataUrls),
-        tools: [createResponsesImageTool(config, params, inputImageDataUrls.length > 0)],
-        tool_choice: "required",
-    };
-    if (config.streamImages) body.stream = true;
-
-    return requestAndParseImages(
-        config,
-        "/responses",
-        body,
-        params.timeoutSeconds,
-        () =>
-            requestWithTransientRetry(() =>
-                withTimeout(params.timeoutSeconds, params.signal, (signal) =>
-                    fetch(aiApiUrl(config, "/responses"), {
-                        method: "POST",
-                        headers: aiHeaders(config, "application/json"),
-                        body: JSON.stringify(body),
-                        signal,
-                    }),
-                ),
-            ),
-        async (response) => {
-            if (config.streamImages && isEventStreamResponse(response)) {
-                const images = await parseResponsesStreamResponse(response, mime);
-                return { images, responseBody: summarizeGeneratedImages(images, "event-stream") };
-            }
-            const payload = (await response.json()) as ResponsesApiResponse;
-            return { images: parseResponsesPayload(payload, mime), responseBody: stringifyLogPayload(payload) };
-        },
-    );
-}
-
-async function requestChatImagesSingle(config: AiConfig, prompt: string, inputImageDataUrls: string[], params: ImageRequestParams): Promise<GeneratedImage[]> {
-    const body = createChatImageBody(config, prompt, inputImageDataUrls, params);
-    return requestAndParseImages(
-        config,
-        "/chat/completions",
-        body,
-        params.timeoutSeconds,
-        () => requestWithTransientRetry(() => withTimeout(params.timeoutSeconds, params.signal, (signal) => fetch(aiApiUrl(config, "/chat/completions"), {
-            method: "POST",
-            headers: aiHeaders(config, "application/json"),
-            body: JSON.stringify(body),
-            signal,
-        }))),
-        async (response) => {
-            const payload = await response.json() as ChatImagesApiResponse;
-            return { images: parseChatImagesPayload(payload), responseBody: stringifyLogPayload(payload) };
-        },
-    );
-}
-
-async function requestAndParseImages(config: AiConfig, endpoint: string, requestBody: unknown, timeoutSeconds: number, fetchResponse: () => Promise<Response>, parseResponse: (response: Response) => Promise<ParsedImageResponse>) {
-    const startedAt = Date.now();
-    let logged = false;
-    try {
-        const response = await fetchResponse();
-        if (!response.ok) {
-            const error = await fetchErrorDetail(response, "请求失败");
-            logged = true;
-            void writeLocalAICallLog(config, endpoint, startedAt, response.status, timeoutSeconds, stringifyLogPayload(requestBody), stringifyLogPayload(error.detail || error.message), error.message);
-            throw new ImageRequestError(error.message, error.detail);
-        }
-        const parsed = await parseResponse(response);
-        logged = true;
-        void writeLocalAICallLog(config, endpoint, startedAt, response.status, timeoutSeconds, stringifyLogPayload(requestBody), parsed.responseBody, "");
-        return parsed.images;
-    } catch (error) {
-        if (!logged) {
-            void writeLocalAICallLog(config, endpoint, startedAt, 0, timeoutSeconds, stringifyLogPayload(requestBody), "", error instanceof ImageRequestError ? error.detail || error.message : error instanceof Error ? error.message : "请求失败");
-        }
-        throw error;
-    }
-}
-
-async function requestImages(config: AiConfig & { seedIndex?: number; seedCount?: number }, prompt: string, references: ReferenceImage[], signal?: AbortSignal): Promise<GeneratedImage[]> {
-	const translation = await findParameterTranslation(config);
-	if (translation) {
-		const input = await imageTranslationInput(config,prompt,references,createImageRequestParams(config));
-		const result = await executeParameterTranslation(config,translation,input,signal);
-		return result.urls.map((dataUrl) => ({id:nanoid(),dataUrl}));
-	}
-    assertImageReferencesSupported(config.model, references);
-    const params = { ...createImageRequestParams(config), signal };
-    const inputImageDataUrls = references.length ? await Promise.all(references.map((image) => imageToDataUrl(image))) : [];
-    const useConcurrentSingleRequests = isGeminiConfig(config) || config.apiMode === "responses" || config.apiMode === "chat" || config.codexCli || config.streamImages || isZhipuImageModel(config.model);
-    if (params.n > 1 && useConcurrentSingleRequests) {
-        const results = await Promise.allSettled(Array.from({ length: params.n }, () => requestImages({ ...config, count: "1" }, prompt, references, signal)));
-        const images = results.flatMap((result) => (result.status === "fulfilled" ? result.value : []));
-        if (images.length) return images;
-        const firstError = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
-        throw firstError?.reason || new Error("所有并发请求均失败");
-    }
-    if (references.length && isAgnesImageModel(config.model)) {
-        return requestAgnesImageEdit(config, prompt, references, params);
-    }
-    if (config.apiMode === "chat" && !isGeminiConfig(config) && !isZhipuImageModel(config.model)) return requestChatImagesSingle(config, prompt, inputImageDataUrls, params);
-    if (config.apiMode === "responses" && !isGeminiConfig(config) && !isZhipuImageModel(config.model)) return requestResponsesSingle(config, prompt, inputImageDataUrls, params);
-    return references.length ? requestImageEditSingle(config, prompt, references, params) : requestImageGenerationSingle(config, prompt, params);
-}
-
-async function imageTranslationInput(config: AiConfig, prompt: string, references: ReferenceImage[], params: ImageRequestParams): Promise<TranslationInput> {
-    return {
-        kind: "image",
-        variables: {
-            model: config.model,
-            prompt: withPromptGuard(config, withSystemPrompt(config, prompt)),
-            size: params.size,
-            aspectRatio: normalizeTranslationAspectRatio(config.size),
-            quality: config.quality,
-            count: params.n,
-            images: await Promise.all(references.map(async (ref) => publicHttpUrl(ref.url) || publicHttpUrl(ref.dataUrl) || imageToDataUrl(ref))),
-        },
-    };
-}
-
-async function syncGeneratedImages(images: GeneratedImage[]) {
-    return Promise.all(images.map(async (image) => {
-        const stored = await autoSyncImage(image.dataUrl, image.id, image.storageKey);
-        return stored ? { id: image.id, dataUrl: stored.url, seed: image.seed, storageKey: stored.storageKey, width: stored.width, height: stored.height, bytes: stored.bytes, mimeType: stored.mimeType } : image;
-    }));
-}
-
-async function syncCanvasImageTask(task: CanvasImageTask, resultId = task.started_at): Promise<CanvasImageTask> {
+async function syncCanvasImageTask(task: CanvasImageTask): Promise<CanvasImageTask> {
     if (!["completed", "complete", "done", "succeeded", "success"].includes((task.status || "").toLowerCase())) return task;
     const urls = [...new Set([...(task.image_urls || []), task.image_url || task.url || ""].map((url) => url.trim()).filter(Boolean))];
-    const imageStorage = await Promise.all(urls.map((url, index) => autoSyncImage(url, `${task.id}:${resultId}:${index}`, index === 0 ? task.storageKey : undefined)));
+    const imageStorage = await Promise.all(urls.map((url, index) => autoSyncImage(url, `${task.id}:${task.started_at}:${index}`, index === 0 ? task.storageKey : undefined)));
     if (!imageStorage.some(Boolean)) return task;
     const syncedUrls = urls.map((url, index) => imageStorage[index]?.url || url);
     const stored = imageStorage[0];
     return { ...task, ...(stored ? { storageKey: stored.storageKey, bytes: stored.bytes, mimeType: stored.mimeType } : {}), url: syncedUrls[0], image_url: syncedUrls[0], ...(task.image_urls?.length ? { image_urls: syncedUrls } : {}), imageStorage };
 }
 
-export async function requestGeneration(config: AiConfig & { seedIndex?: number; seedCount?: number }, prompt: string) {
-    try {
-        const images = await requestImages(config, prompt, []);
-        refreshRemoteUser(config);
-        return syncGeneratedImages(images);
-    } catch (error) {
-        if (error instanceof ImageRequestError) throw error;
-        throw new Error(error instanceof Error ? error.message : "请求失败");
-    }
-}
-
-export async function requestEdit(config: AiConfig & { seedIndex?: number; seedCount?: number }, prompt: string, references: ReferenceImage[]) {
-    try {
-        const images = await requestImages(config, prompt, references);
-        refreshRemoteUser(config);
-        return syncGeneratedImages(images);
-    } catch (error) {
-        if (error instanceof ImageRequestError) throw error;
-        throw new Error(error instanceof Error ? error.message : "请求失败");
-    }
-}
-
-export async function createCanvasImageTask(config: AiConfig & { seedIndex?: number; seedCount?: number }, prompt: string, references: ReferenceImage[], options: CanvasImageTaskOptions = {}): Promise<CanvasImageTask> {
-	const translation = await findParameterTranslation(config);
-    if (!usesAccountProxy(config)) {
-        const images = await requestImages({ ...config, count: "1" }, prompt, references, options.signal);
-        options.signal?.throwIfAborted();
-        const [image] = images;
-        if (!image) throw new Error("接口没有返回图片");
-        return syncCanvasImageTask({
-            id: options.clientTaskId || nanoid(),
-            source: options.source || "canvas",
-            source_id: options.sourceId || "",
-            node_id: options.nodeId || "",
-            model: config.model,
-            prompt,
-            status: "completed",
-            progress: 100,
-            image_url: image.dataUrl,
-            ...(translation || isKIESeedreamLayerDecompositionModel(config.model) ? { image_urls: images.map((item) => item.dataUrl) } : {}),
-        }, image.id);
-    }
-    const params = createImageRequestParams({ ...config, count: "1" });
-    const request: RequestInit = translation ? {method:"POST",headers:translationHeaders(config,translation),body:JSON.stringify({endpoint:references.length ? "/images/edits" : "/images/generations",nodeId:options.nodeId || "",source:options.source || "canvas",sourceId:options.sourceId || "",clientTaskId:options.clientTaskId || "",prompt,request:translationBody(config,await imageTranslationInput(config,prompt,references,params))})} : await createCanvasImageTaskRequest({ ...config, count: "1" }, prompt, references, params, options);
+export async function createCanvasImageTask(config: AiConfig, prompt: string, references: ReferenceImage[], options: CanvasImageTaskOptions = {}): Promise<CanvasImageTask> {
+    const token = requireGenerationToken();
+    const singleImageConfig = { ...config, channelMode: "local" as const, count: "1" };
+    const request = await createCanvasImageTaskRequest(singleImageConfig, prompt, references, createImageRequestParams(singleImageConfig), options, token);
     options.signal?.throwIfAborted();
     options.onServerTask?.();
     const response = await fetch(withBasePath("/api/v1/canvas/image-tasks"), request);
@@ -1061,13 +324,12 @@ export async function createCanvasImageTask(config: AiConfig & { seedIndex?: num
     }
     const payload = (await response.json()) as { code?: number; msg?: string; data?: CanvasImageTask };
     if (payload.code !== 0 || !payload.data) throw new ImageRequestError(payload.msg || "图片任务创建失败", payload);
-    refreshRemoteUser(config);
+    void useUserStore.getState().hydrateUser();
     return syncCanvasImageTask(payload.data);
 }
 
 export async function pollCanvasImageTaskStatus(taskId: string, signal?: AbortSignal): Promise<CanvasImageTask> {
-    const token = useUserStore.getState().token;
-    if (!token) throw new Error("请先登录后再使用云端渠道");
+    const token = requireGenerationToken();
     const response = await fetch(withBasePath(`/api/v1/canvas/image-tasks/${encodeURIComponent(taskId)}`), {
         signal,
         headers: { Authorization: `Bearer ${token}` },
@@ -1081,12 +343,11 @@ export async function pollCanvasImageTaskStatus(taskId: string, signal?: AbortSi
     return syncCanvasImageTask(payload.data);
 }
 
-async function createCanvasImageTaskRequest(config: AiConfig & { seedIndex?: number; seedCount?: number }, prompt: string, references: ReferenceImage[], params: ImageRequestParams, options: CanvasImageTaskOptions): Promise<RequestInit> {
+async function createCanvasImageTaskRequest(config: AiConfig, prompt: string, references: ReferenceImage[], params: ImageRequestParams, options: CanvasImageTaskOptions, token: string): Promise<RequestInit> {
     assertImageReferencesSupported(config.model, references);
     const taskChannelId = channelIdForActiveModel(config);
-    const taskChannelHeader: Record<string, string> = config.channelMode === "remote" && taskChannelId ? { "X-Model-Channel-ID": taskChannelId } : {};
-    const tokenHeaders = { ...aiHeaders(config), ...taskChannelHeader };
-    const jsonHeaders = { ...aiHeaders(config, "application/json"), ...taskChannelHeader };
+    const tokenHeaders = { Authorization: `Bearer ${token}` };
+    const jsonHeaders = { ...tokenHeaders, "Content-Type": "application/json" };
     const meta = { nodeId: options.nodeId || "", source: options.source || "canvas", sourceId: options.sourceId || "", clientTaskId: options.clientTaskId || "", prompt, channelId: taskChannelId };
     if (isGeminiConfig(config)) {
         const body = await createGeminiImageBody(config, prompt, references, params);
@@ -1198,117 +459,6 @@ async function createCanvasImageTaskRequest(config: AiConfig & { seedIndex?: num
     };
 }
 
-export async function requestImageQuestion(config: AiConfig, messages: ChatCompletionMessage[], onDelta: (text: string) => void, signal?: AbortSignal) {
-    if (isGeminiConfig(config)) return requestGeminiText(config, messages, onDelta, signal);
-    let answer = "";
-
-    try {
-        await withTimeout(IMAGE_REQUEST_TIMEOUT_SECONDS, signal, async (requestSignal) => {
-            const response = await fetch(aiApiUrl(config, "/chat/completions"), {
-                method: "POST",
-                headers: { ...aiHeaders(config, "application/json"), ...(signal && usesAccountProxy(config) ? { "X-Canvas-Node-Request": "true" } : {}) },
-                body: JSON.stringify({ model: config.model, messages: withSystemMessage(config, messages), stream: true }),
-                signal: requestSignal,
-            });
-            if (!response.ok) {
-                const error = await fetchErrorDetail(response, "请求失败");
-                throw new ImageRequestError(error.message, error.detail);
-            }
-            if (isEventStreamResponse(response)) {
-                await readJsonServerSentEvents(response, (event) => {
-                    const delta = (event.choices as Array<{ delta?: { content?: string } }> | undefined)?.[0]?.delta?.content || "";
-                    if (!delta) return;
-                    answer += delta;
-                    onDelta(answer);
-                });
-                return;
-            }
-            const payload = (await response.json()) as {
-                code?: number;
-                msg?: string;
-                error?: { message?: string };
-                choices?: Array<{ message?: { content?: string | null } }>;
-                data?: { choices?: Array<{ message?: { content?: string | null } }> };
-            };
-            if (typeof payload.code === "number" && payload.code !== 0) throw new Error(payload.msg || "请求失败");
-            const content = payload.choices?.[0]?.message?.content || payload.data?.choices?.[0]?.message?.content || "";
-            if (!content && payload.error?.message) throw new Error(payload.error.message);
-            if (content) {
-                answer = content;
-                onDelta(answer);
-            }
-        });
-    } catch (error) {
-        throw new Error(readAxiosError(error, "请求失败"));
-    }
-    refreshRemoteUser(config);
-    return answer || "没有返回内容";
-}
-
-export async function fetchImageModels(config: AiConfig) {
-    if (config.channelMode === "remote") return config.models;
-    const channel = localChannelForActiveModel(config);
-    if (channel?.protocol === "gemini") return fetchGeminiModels(channel.baseUrl, channel.apiKey);
-    if (channel?.protocol === "autodl") return (await fetchAutoDLWorkflows(channel.baseUrl)).map((workflow) => workflow.uuid);
-    if (isMiniMaxChannel(channel)) return [...miniMaxModels];
-    if (isMimoChannel(channel || { baseUrl: config.baseUrl })) return [...mimoModels];
-    if (channel?.protocol === "ark" && buildApiUrl(channel.baseUrl, "").toLowerCase().endsWith("/api/plan/v3")) return [
-        "doubao-seed-2.0-mini",
-        "doubao-seed-2.0-lite",
-        "deepseek-v4-flash",
-        "glm-5.3-flash",
-        "doubao-seed-2.1-turbo",
-        "doubao-seed-evolving",
-        "minimax-m3",
-        "glm-5.3",
-        "kimi-k2.7-code",
-        "deepseek-v4-pro",
-        "kimi-k3",
-        "deepseek-v4.1-flash",
-        "doubao-seedance-2.5",
-        "doubao-seedance-2.0",
-        "doubao-seedance-2.0-fast",
-        "doubao-seedance-2.0-mini",
-        "doubao-seedance-1.5-pro",
-    ];
-    try {
-        const response = await axios.get<{ data?: Array<{ id?: string }>; error?: { message?: string } }>(buildApiUrl(config.baseUrl, "/models"), {
-            headers: {
-                Authorization: `Bearer ${config.apiKey}`,
-            },
-            timeout: IMAGE_REQUEST_TIMEOUT_SECONDS * 1000,
-        });
-        return (response.data.data || [])
-            .map((model) => model.id)
-            .filter((id): id is string => Boolean(id))
-            .sort((a, b) => a.localeCompare(b));
-    } catch (error) {
-        throw new Error(readAxiosError(error, "读取模型失败"));
-    }
-}
-
-async function requestGeminiImageSingle(config: AiConfig, prompt: string, references: ReferenceImage[], params: ImageRequestParams): Promise<GeneratedImage[]> {
-    const body = await createGeminiImageBody(config, prompt, references, params);
-    const proxy = usesAccountProxy(config);
-    const channel = localChannelForActiveModel(config);
-    const nativeBody = proxy ? body : withoutModel(body);
-    return requestAndParseImages(
-        config,
-        references.length ? "/images/edits" : "/images/generations",
-        body,
-        params.timeoutSeconds,
-        () => requestWithTransientRetry(() => withTimeout(params.timeoutSeconds, params.signal, (signal) => fetch(
-            proxy ? withBasePath(`/api/v1${references.length ? "/images/edits" : "/images/generations"}`) : geminiActionUrl(channel?.baseUrl || config.baseUrl, config.model, "generateContent"),
-            { method: "POST", headers: proxy ? aiHeaders(config, "application/json") : geminiDirectHeaders(config), body: JSON.stringify(nativeBody), signal },
-        ))),
-        async (response) => {
-            const payload = await response.json() as Record<string, unknown>;
-            const images = parseGeminiImages(payload);
-            return { images, responseBody: stringifyLogPayload(payload) };
-        },
-    );
-}
-
 async function createGeminiImageBody(config: AiConfig, prompt: string, references: ReferenceImage[], params: ImageRequestParams) {
     const image = geminiImageSettings(config.model, config.quality, config.size, params.size);
     const parts: Array<Record<string, unknown>> = [{ text: withPromptGuard(config, prompt) }];
@@ -1350,97 +500,6 @@ function normalizeGeminiImageRatio(value: string) {
     return ratios.reduce((best, current) => Math.abs(current[1] - ratio) < Math.abs(best[1] - ratio) ? current : best)[0];
 }
 
-function parseGeminiImages(payload: Record<string, unknown>) {
-    const candidates = Array.isArray(payload.candidates) ? payload.candidates as Array<Record<string, unknown>> : [];
-    const images = candidates.flatMap((candidate) => {
-        const content = candidate.content && typeof candidate.content === "object" ? candidate.content as Record<string, unknown> : {};
-        const parts = Array.isArray(content.parts) ? content.parts as Array<Record<string, unknown>> : [];
-        return parts.flatMap((part) => {
-            if (part.thought === true) return [];
-            const inlineData = part.inlineData && typeof part.inlineData === "object" ? part.inlineData as Record<string, unknown> : {};
-            const data = typeof inlineData.data === "string" ? inlineData.data : "";
-            if (!data) return [];
-            const mimeType = typeof inlineData.mimeType === "string" ? inlineData.mimeType : IMAGE_MIME;
-            return [{ id: nanoid(), dataUrl: `data:${mimeType};base64,${data}` }];
-        });
-    });
-    if (!images.length) throw new ImageRequestError(geminiErrorMessage(payload, "Gemini 接口没有返回图片"), payload);
-    return images;
-}
-
-async function requestGeminiText(config: AiConfig, messages: ChatCompletionMessage[], onDelta: (text: string) => void, signal?: AbortSignal) {
-    const body = await createGeminiTextBody(config, withSystemMessage(config, messages));
-    const proxy = usesAccountProxy(config);
-    const channel = localChannelForActiveModel(config);
-    const response = await fetch(proxy ? withBasePath("/api/v1/chat/completions") : geminiActionUrl(channel?.baseUrl || config.baseUrl, config.model, "streamGenerateContent"), {
-        method: "POST",
-        headers: proxy ? { ...aiHeaders(config, "application/json"), ...(signal ? { "X-Canvas-Node-Request": "true" } : {}) } : geminiDirectHeaders(config),
-        body: JSON.stringify(proxy ? body : withoutModel(body)),
-        signal,
-    });
-    if (!response.ok) {
-        const error = await fetchErrorDetail(response, "请求失败");
-        throw new ImageRequestError(error.message, error.detail);
-    }
-    let answer = "";
-    await readJsonServerSentEvents(response, (event) => {
-        const candidates = Array.isArray(event.candidates) ? event.candidates as Array<Record<string, unknown>> : [];
-        const delta = candidates.flatMap((candidate) => {
-            const content = candidate.content && typeof candidate.content === "object" ? candidate.content as Record<string, unknown> : {};
-            return Array.isArray(content.parts) ? content.parts as Array<Record<string, unknown>> : [];
-        }).map((part) => typeof part.text === "string" ? part.text : "").join("");
-        if (delta) {
-            answer += delta;
-            onDelta(answer);
-        }
-    });
-    refreshRemoteUser(config);
-    return answer || "没有返回内容";
-}
-
-async function createGeminiTextBody(config: AiConfig, messages: ChatCompletionMessage[]) {
-    const systemParts: Array<{ text: string }> = [];
-    const contents: Array<{ role: string; parts: Array<Record<string, unknown>> }> = [];
-    for (const message of messages) {
-        if (message.role === "system") {
-            const text = typeof message.content === "string" ? message.content : message.content.filter((part) => part.type === "text").map((part) => part.type === "text" ? part.text : "").join("\n");
-            if (text.trim()) systemParts.push({ text });
-            continue;
-        }
-        const parts: Array<Record<string, unknown>> = [];
-        for (const part of typeof message.content === "string" ? [{ type: "text" as const, text: message.content }] : message.content) {
-            if (part.type === "text") parts.push({ text: part.text });
-            else parts.push(dataUrlToGeminiInlineData(await imageToDataUrl({ dataUrl: part.image_url.url, url: part.image_url.url })));
-        }
-        contents.push({ role: message.role === "assistant" ? "model" : "user", parts });
-    }
-    return { model: config.model, stream: true, ...(systemParts.length ? { systemInstruction: { parts: systemParts } } : {}), contents };
-}
-
-async function fetchGeminiModels(baseUrl: string, apiKey: string) {
-    const result: string[] = [];
-    let pageToken = "";
-    do {
-        const url = new URL(`${normalizeGeminiBaseUrl(baseUrl)}/v1beta/models`);
-        if (pageToken) url.searchParams.set("pageToken", pageToken);
-        const response = await fetch(url, { headers: { "x-goog-api-key": apiKey } });
-        if (!response.ok) throw new Error(geminiErrorMessage(await response.json().catch(() => ({})), `读取模型失败（${response.status}）`));
-        const payload = await response.json() as { models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>; nextPageToken?: string };
-        for (const item of payload.models || []) {
-            const name = item.name?.replace(/^models\//, "") || "";
-            const methods = item.supportedGenerationMethods || [];
-            if (name && !/embed|embedding/i.test(name) && (methods.includes("generateContent") || methods.includes("predictLongRunning") || /^(veo-|imagen-)/i.test(name))) result.push(name);
-        }
-        pageToken = payload.nextPageToken || "";
-    } while (pageToken);
-    if (!result.length) throw new Error("Gemini 模型列表为空");
-    return Array.from(new Set(result)).sort((a, b) => a.localeCompare(b));
-}
-
-function withoutModel<T extends { model: string; stream?: boolean }>(body: T) {
-    const { model: _model, stream: _stream, ...nativeBody } = body;
-    return nativeBody;
-}
 function isAgnesImageModel(model: string) {
     const m = model.toLowerCase().replace(/[\s_]+/g, "-");
     return m.startsWith("agnes-image") || m.startsWith("agens-image");
@@ -1493,63 +552,12 @@ function publicHttpUrl(value?: string) {
     }
 }
 
-async function requestAgnesImageEdit(config: AiConfig & { seedIndex?: number; seedCount?: number }, prompt: string, references: ReferenceImage[], params: ImageRequestParams): Promise<GeneratedImage[]> {
-    const mime = IMAGE_MIME;
-
-    // 获取所有参考图的公共 HTTP 链接或降级为 base64 数组，完美对齐 extra_body.image
-    const imageUrls = await Promise.all(
-        references.map(async (ref) => {
-            const resolvedUrl = await resolveImageUrl(ref.storageKey, "");
-            for (const url of [ref.dataUrl, ref.url, resolvedUrl]) {
-                const publicUrl = publicHttpUrl(url);
-                if (publicUrl) return publicUrl;
-            }
-            return imageToDataUrl(ref);
-        })
-    );
-
-    const body: Record<string, unknown> = {
-        model: config.model,
-        prompt: withPromptGuard(config, withSystemPrompt(config, prompt)),
-        extra_body: {
-            image: imageUrls, // 👈 核心对齐：官方文档参考图参数 extra_body.image 数组
-        },
-    };
-    applyAgnesImageSize(body, config, params);
-
-    return requestAndParseImages(
-        config,
-        "/images/generations", // 核心对齐：官方图生图同样使用 /images/generations 接口
-        body,
-        params.timeoutSeconds,
-        () =>
-            requestWithTransientRetry(() =>
-                withTimeout(params.timeoutSeconds, params.signal, (signal) =>
-                    fetch(aiApiUrl(config, "/images/generations"), {
-                        method: "POST",
-                        headers: aiHeaders(config, "application/json"),
-                        body: JSON.stringify(body),
-                        signal,
-                    }),
-                ),
-            ),
-        async (response) => {
-            if (config.streamImages && isEventStreamResponse(response)) {
-                const images = await parseImagesStreamResponse(response, mime);
-                return { images, responseBody: summarizeGeneratedImages(images, "event-stream") };
-            }
-            const payload = (await response.json()) as ImageApiResponse;
-            const images = parseImagePayload(payload, mime);
-            return { images, responseBody: stringifyLogPayload(payload) };
-        },
-    );
-}
-
-export async function listCanvasImageTasks(config: AiConfig, sources: Array<"image-workbench" | "canvas"> = []) {
-    if (!usesAccountProxy(config)) return [];
+export async function listCanvasImageTasks(sources: Array<"image-workbench" | "canvas"> = []) {
+    const token = useUserStore.getState().token;
+    if (!token) return [];
     const query = sources.length ? `?${sources.map((source) => `source=${encodeURIComponent(source)}`).join("&")}` : "";
     const response = await fetch(withBasePath(`/api/v1/canvas/image-tasks${query}`), {
-        headers: aiHeaders(config),
+        headers: { Authorization: `Bearer ${token}` },
     });
     if (!response.ok) {
         const error = await fetchErrorDetail(response, "读取图片任务失败");
@@ -1560,12 +568,13 @@ export async function listCanvasImageTasks(config: AiConfig, sources: Array<"ima
     return payload.data;
 }
 
-export async function batchCanvasImageTaskStatus(config: AiConfig, ids: string[]) {
+export async function batchCanvasImageTaskStatus(ids: string[]) {
     const taskIds = Array.from(new Set(ids.map((id) => id.trim()).filter(Boolean)));
-    if (!usesAccountProxy(config) || !taskIds.length) return [];
+    const token = useUserStore.getState().token;
+    if (!token || !taskIds.length) return [];
     const response = await fetch(withBasePath("/api/v1/canvas/image-tasks/status"), {
         method: "POST",
-        headers: aiHeaders(config, "application/json"),
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
         body: JSON.stringify({ ids: taskIds }),
     });
     if (!response.ok) {
@@ -1577,11 +586,12 @@ export async function batchCanvasImageTaskStatus(config: AiConfig, ids: string[]
     return Promise.all(payload.data.map((task) => syncCanvasImageTask(task)));
 }
 
-export async function deleteCanvasImageTask(config: AiConfig, task?: CanvasImageTask | null) {
-    if (!usesAccountProxy(config) || !task?.id) return;
+export async function deleteCanvasImageTask(task?: CanvasImageTask | null) {
+    const token = useUserStore.getState().token;
+    if (!token || !task?.id) return;
     const response = await fetch(withBasePath(`/api/v1/canvas/image-tasks/${encodeURIComponent(task.id)}`), {
         method: "DELETE",
-        headers: aiHeaders(config),
+        headers: { Authorization: `Bearer ${token}` },
     });
     if (!response.ok) {
         const error = await fetchErrorDetail(response, "删除图片任务失败");

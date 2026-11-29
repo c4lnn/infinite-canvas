@@ -21,7 +21,7 @@ export enum CanvasNodeType {
 }
 
 export type CanvasNodeStatus = "idle" | "success" | "loading" | "stopping" | "stopped" | "error";
-export type CanvasGenerationMode = "text" | "image" | "video" | "audio";
+export type CanvasGenerationMode = "text" | "image" | "video";
 export type CanvasImageGenerationType = "generation" | "edit";
 
 export type CameraControlOptions = {
@@ -55,26 +55,6 @@ export type CanvasNodeMetadata = {
     generateAudio?: string;
     characterOrientation?: string;
     watermark?: string;
-    audioVoice?: string;
-    audioFormat?: string;
-    audioSpeed?: string;
-    audioInstructions?: string;
-    grokTtsVoice?: string;
-    grokTtsLanguage?: string;
-    grokTtsFormat?: string;
-    grokTtsSpeed?: string;
-    glmTtsVoice?: string;
-    glmTtsFormat?: string;
-    glmTtsSpeed?: string;
-    mimoTtsVoice?: string;
-    mimoTtsFormat?: string;
-    mimoVoiceDesignPrompt?: string;
-    geminiTtsVoice?: string;
-    miniMaxTtsVoice?: string;
-    miniMaxTtsFormat?: string;
-    miniMaxTtsSpeed?: string;
-    mimoVoiceCloneAudioNodeId?: string;
-    referenceAudioNodeId?: string;
     references?: string[];
     naturalWidth?: number;
     naturalHeight?: number;
@@ -95,13 +75,10 @@ export type CanvasNodeMetadata = {
     taskBackend?: "account";
     imageTaskId?: string;
     imageTaskResultId?: string;
-    audioTaskId?: string;
-    audioTaskResultId?: string;
     videoTaskId?: string;
     videoDraft?: boolean;
     videoDraftTaskId?: string;
     videoTaskVideoId?: string;
-    videoTaskTranslation?: import("@/services/api/video").VideoResponse["translationSnapshot"];
     firstFrameNodeId?: string;
     lastFrameNodeId?: string;
     multiShot?: string;

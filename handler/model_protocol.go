@@ -1,8 +1,6 @@
 package handler
 
 import (
-	"encoding/json"
-	"errors"
 	"net/http"
 	"net/url"
 	"strings"
@@ -16,7 +14,6 @@ type aiProtocolRequestMode uint8
 const (
 	aiProtocolProxyRequest aiProtocolRequestMode = iota
 	aiProtocolVideoRequest
-	aiProtocolDirectRequest
 )
 
 type aiProtocolRequest struct {
@@ -28,34 +25,28 @@ type aiProtocolRequest struct {
 	endpoint     string
 	path         string
 	failureLabel string
-	protocol     string
-	formData     bool
 }
 
 type aiProtocolAdapter struct {
-	id            string
 	path          func(model.ModelChannel, string, string) (string, bool)
 	url           func(model.ModelChannel, string, string) (string, bool)
 	prepare       func(aiProtocolRequest) (aiProtocolRequest, bool, error)
 	copyResponse  func(http.ResponseWriter, *http.Response, *http.Request, model.ModelChannel, aiLogContext, func()) bool
 	videoResponse func([]byte, *http.Request, model.ModelChannel, string, bool) ([]byte, bool)
 	videoError    func([]byte, model.ModelChannel, string, bool) string
-	videoContent  func(http.ResponseWriter, *http.Request, string) bool
 	videoID       func(string, string) bool
 	allImages     func(string) bool
-	uploads       func(model.ModelChannel, map[string]bool) (map[string]directAIUpload, error)
 }
 
 // HTTP 混合钩子留在原 handler 包边界，避免 service 反向依赖 handler。
 // 表只初始化一次；每阶段只执行自身钩子，bool 表示停止匹配，不表示字段是否改变。
 var builtinAIProtocols = []aiProtocolAdapter{
 	{
-		id: service.ModelChannelProtocolAutoDL,
 		path: func(channel model.ModelChannel, modelName string, path string) (string, bool) {
 			if !service.IsAutoDLChannel(channel) {
 				return path, false
 			}
-			if path == "/videos" || path == "/audio/speech" {
+			if path == "/videos" {
 				return service.AutoDLTaskPath(modelName, false), true
 			}
 			if strings.HasPrefix(path, "/videos/") && !strings.HasSuffix(path, "/content") {
@@ -71,16 +62,8 @@ var builtinAIProtocols = []aiProtocolAdapter{
 			}
 			return transformAutoDLVideoResponse(payload), true
 		},
-		uploads: func(_ model.ModelChannel, kinds map[string]bool) (map[string]directAIUpload, error) {
-			if len(kinds) > 0 {
-				return nil, errors.New("AutoDL 参考素材请使用现有云存储上传后的地址")
-			}
-			return nil, nil
-		},
 	},
 	{
-		id:           service.ModelChannelProtocolGemini,
-		videoContent: serveGeminiVideoTaskContent,
 		path: func(channel model.ModelChannel, modelName string, path string) (string, bool) {
 			if !service.IsGeminiChannel(channel) {
 				return path, false
@@ -88,7 +71,7 @@ var builtinAIProtocols = []aiProtocolAdapter{
 			switch path {
 			case "/chat/completions":
 				return service.GeminiModelActionPath(modelName, "streamGenerateContent") + "?alt=sse", true
-			case "/images/generations", "/images/edits", "/audio/speech":
+			case "/images/generations", "/images/edits":
 				return service.GeminiModelActionPath(modelName, "generateContent"), true
 			case "/videos":
 				return service.GeminiModelActionPath(modelName, "predictLongRunning"), true
@@ -99,7 +82,7 @@ var builtinAIProtocols = []aiProtocolAdapter{
 			return path, false
 		},
 		prepare: func(input aiProtocolRequest) (aiProtocolRequest, bool, error) {
-			if input.mode == aiProtocolDirectRequest || !service.IsGeminiChannel(input.channel) {
+			if !service.IsGeminiChannel(input.channel) {
 				return input, false, nil
 			}
 			input.failureLabel = "Gemini"
@@ -118,32 +101,7 @@ var builtinAIProtocols = []aiProtocolAdapter{
 		},
 	},
 	{
-		id: service.ModelChannelProtocolMiMo,
-		path: func(_ model.ModelChannel, modelName string, path string) (string, bool) {
-			if service.IsMiMoTTSModelName(modelName) && path == "/audio/speech" {
-				return "/chat/completions", true
-			}
-			return path, false
-		},
-		prepare: func(input aiProtocolRequest) (aiProtocolRequest, bool, error) {
-			if input.mode != aiProtocolProxyRequest || !service.IsMiMoTTSModelName(input.modelName) || input.endpoint != "/audio/speech" {
-				return input, false, nil
-			}
-			input.failureLabel = "MiMo TTS"
-			var err error
-			input.body, input.contentType, err = normalizeMiMoTTSBody(input.body, input.contentType, input.modelName)
-			return input, true, err
-		},
-		copyResponse: func(w http.ResponseWriter, response *http.Response, _ *http.Request, _ model.ModelChannel, context aiLogContext, onFailure func()) bool {
-			return copyMiMoTTSResponse(w, response, context, onFailure)
-		},
-	},
-	{
-		id: service.ModelChannelProtocolMiniMax,
 		path: func(channel model.ModelChannel, modelName string, path string) (string, bool) {
-			if service.IsMiniMaxChannel(channel) && service.IsMiniMaxTTSModelName(modelName) && path == "/audio/speech" {
-				return "/v1/t2a_v2", true
-			}
 			if !isMiniMaxH3Channel(channel, modelName) {
 				return path, false
 			}
@@ -158,8 +116,6 @@ var builtinAIProtocols = []aiProtocolAdapter{
 			}
 			return path, true
 		},
-		prepare:      prepareMiniMaxTTSRequest,
-		copyResponse: copyMiniMaxTTSResponse,
 		videoResponse: func(payload []byte, request *http.Request, channel model.ModelChannel, modelName string, status bool) ([]byte, bool) {
 			if status && isMiniMaxH3Channel(channel, modelName) && strings.Contains(request.URL.Path, "/v2/query/video_generation/") {
 				return transformMiniMaxVideoTaskResponse(payload)
@@ -168,7 +124,6 @@ var builtinAIProtocols = []aiProtocolAdapter{
 		},
 	},
 	{
-		id: "model:cogvideox3",
 		path: func(_ model.ModelChannel, modelName string, path string) (string, bool) {
 			if !isCogVideoX3Model(modelName) {
 				return path, false
@@ -186,7 +141,6 @@ var builtinAIProtocols = []aiProtocolAdapter{
 		},
 	},
 	{
-		id:        service.ModelChannelProtocolKIE,
 		allImages: isKIESeedreamLayerDecompositionModel,
 		path: func(channel model.ModelChannel, modelName string, path string) (string, bool) {
 			if !isKIEChannel(channel, modelName) {
@@ -237,21 +191,8 @@ var builtinAIProtocols = []aiProtocolAdapter{
 			}
 			return readKIECreateTaskErrorMessage(payload)
 		},
-		uploads: func(_ model.ModelChannel, kinds map[string]bool) (map[string]directAIUpload, error) {
-			uploads := map[string]directAIUpload{}
-			for kind, uploadPath := range map[string]string{"image": "images/user-uploads", "video": "videos/user-uploads", "audio": "audios/user-uploads"} {
-				if kinds[kind] {
-					uploads[kind] = directAIUpload{
-						URL: kieFileStreamUploadURL, FileField: "file", FileNameField: "fileName",
-						ExtraFields: map[string]string{"uploadPath": uploadPath}, ResponsePaths: []string{"data.downloadUrl", "data.fileUrl", "data.url"},
-					}
-				}
-			}
-			return uploads, nil
-		},
 	},
 	{
-		id: service.ModelChannelProtocolAPIMart,
 		path: func(channel model.ModelChannel, modelName string, path string) (string, bool) {
 			if !isAPIMartChannel(channel, modelName) {
 				return path, false
@@ -280,9 +221,6 @@ var builtinAIProtocols = []aiProtocolAdapter{
 			}
 			video := input.path == "/videos/generations"
 			image := input.mode != aiProtocolVideoRequest && (input.path == "/images/generations" || input.path == "/images/edits")
-			if input.mode == aiProtocolDirectRequest {
-				video, image = input.endpoint == "/videos", input.endpoint != "/videos"
-			}
 			var err error
 			if video {
 				input.failureLabel = "APIMart video"
@@ -308,45 +246,19 @@ var builtinAIProtocols = []aiProtocolAdapter{
 			}
 			return nil, false
 		},
-		uploads: func(channel model.ModelChannel, kinds map[string]bool) (map[string]directAIUpload, error) {
-			if kinds["video"] || kinds["audio"] {
-				return nil, errors.New("APIMart 本地视频和音频参考暂不支持直传，请使用公网媒体地址")
-			}
-			uploads := map[string]directAIUpload{}
-			if kinds["image"] {
-				uploads["image"] = directAIUpload{URL: service.BuildModelChannelURL(channel, apimartImageUploadPath), FileField: "file", ResponsePaths: []string{"url"}}
-			}
-			return uploads, nil
-		},
 	},
 	{
-		id: service.ModelChannelProtocolGrok2API,
 		path: func(channel model.ModelChannel, modelName string, path string) (string, bool) {
 			if !strings.EqualFold(strings.TrimSpace(channel.Protocol), service.ModelChannelProtocolGrok2API) {
 				return path, false
-			}
-			if path == "/audio/speech" && (strings.TrimSpace(modelName) == "" || service.IsSub2APIAudioModel(modelName, "grok")) {
-				return "/tts", true
 			}
 			if (strings.EqualFold(strings.TrimSpace(modelName), "grok-imagine-video") || strings.EqualFold(strings.TrimSpace(modelName), "grok-imagine-video-1.5")) && path == "/videos" {
 				return "/videos/generations", true
 			}
 			return path, false
 		},
-		prepare: func(input aiProtocolRequest) (aiProtocolRequest, bool, error) {
-			if input.mode != aiProtocolProxyRequest || !strings.EqualFold(strings.TrimSpace(input.channel.Protocol), service.ModelChannelProtocolGrok2API) || input.endpoint != "/audio/speech" || (strings.TrimSpace(input.modelName) != "" && !service.IsSub2APIAudioModel(input.modelName, "grok")) {
-				return input, false, nil
-			}
-			input.failureLabel = "Grok TTS"
-			input.path = "/tts"
-			normalized, contentType, err := normalizeGrokTTSBody(input.body, input.contentType, input.modelName)
-			input.body = normalized
-			input.contentType = contentType
-			return input, true, err
-		},
 	},
 	{
-		id: service.ModelChannelProtocolArk,
 		path: func(channel model.ModelChannel, _ string, path string) (string, bool) {
 			if !service.IsArkChannel(channel) {
 				return path, false
@@ -360,12 +272,8 @@ var builtinAIProtocols = []aiProtocolAdapter{
 			return path, true
 		},
 		prepare: prepareArkSeedanceRequest,
-		uploads: func(model.ModelChannel, map[string]bool) (map[string]directAIUpload, error) {
-			return nil, nil
-		},
 	},
 	{
-		id: "model:agnes",
 		videoID: func(modelName string, id string) bool {
 			return isAgnesVideoModel(modelName) && strings.HasPrefix(id, "video_")
 		},
@@ -385,12 +293,11 @@ var builtinAIProtocols = []aiProtocolAdapter{
 		},
 	},
 	{
-		id:   service.ModelChannelProtocolOpenAI,
 		path: func(_ model.ModelChannel, _ string, path string) (string, bool) { return path, true },
 	},
 }
 
-func prepareAIProtocolRequest(input aiProtocolRequest) (aiProtocolRequest, string, error) {
+func prepareAIProtocolRequest(input aiProtocolRequest) (aiProtocolRequest, error) {
 	for _, adapter := range builtinAIProtocols {
 		if adapter.prepare == nil {
 			continue
@@ -399,10 +306,10 @@ func prepareAIProtocolRequest(input aiProtocolRequest) (aiProtocolRequest, strin
 		var err error
 		input, stop, err = adapter.prepare(input)
 		if err != nil || stop {
-			return input, adapter.id, err
+			return input, err
 		}
 	}
-	return input, "", nil
+	return input, nil
 }
 
 func copyAIProtocolResponse(w http.ResponseWriter, response *http.Response, request *http.Request, channel model.ModelChannel, context aiLogContext, onFailure func()) bool {
@@ -452,46 +359,4 @@ func allAIProtocolImageResults(modelName string) bool {
 		}
 	}
 	return false
-}
-
-func normalizeGrokTTSBody(body []byte, contentType string, modelName string) ([]byte, string, error) {
-	var payload map[string]any
-	if err := json.Unmarshal(body, &payload); err != nil {
-		return nil, contentType, errors.New("Grok TTS 请求参数格式无效")
-	}
-	text := firstNonEmpty(
-		strings.TrimSpace(toStringSafe(payload["text"])),
-		strings.TrimSpace(toStringSafe(payload["input"])),
-		strings.TrimSpace(toStringSafe(payload["prompt"])),
-	)
-	if text == "" {
-		return nil, contentType, errors.New("Grok TTS 缺少输入文本")
-	}
-	voiceID := firstNonEmpty(
-		strings.TrimSpace(toStringSafe(payload["voice_id"])),
-		strings.TrimSpace(toStringSafe(payload["voice"])),
-		"eve",
-	)
-	language := firstNonEmpty(strings.TrimSpace(toStringSafe(payload["language"])), "auto")
-	out := map[string]any{
-		"model":    firstNonEmpty(strings.TrimSpace(modelName), strings.TrimSpace(toStringSafe(payload["model"])), "grok-voice-latest"),
-		"text":     text,
-		"input":    text,
-		"voice_id": voiceID,
-		"language": language,
-	}
-	if outputFormat, ok := payload["output_format"].(map[string]any); ok && len(outputFormat) > 0 {
-		out["output_format"] = outputFormat
-	} else {
-		codec := strings.ToLower(firstNonEmpty(strings.TrimSpace(toStringSafe(payload["response_format"])), "mp3"))
-		out["output_format"] = map[string]any{"codec": codec}
-	}
-	if speed, ok := payload["speed"]; ok && speed != nil {
-		out["speed"] = speed
-	}
-	encoded, err := json.Marshal(out)
-	if err != nil {
-		return nil, contentType, err
-	}
-	return encoded, "application/json", nil
 }

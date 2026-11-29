@@ -33,4 +33,4 @@
 
 #### Scenario: 构建发布产物不含 ComfyUI Bridge 二进制
 - **WHEN** 执行容器构建或前端生产构建
-- **THEN** 构建流程不触发 ComfyUI Bridge 交叉编译，静态资源目录不包含 ComfyUI Bridge 可执行文件，同时画布内置 Codex Agent 与外部 MCP 功能保持可用
+- **THEN** 构建流程不触发 ComfyUI Bridge 交叉编译，静态资源目录不包含 ComfyUI Bridge 可执行文件，且画布不包含对话式 Agent、Codex 或外部 MCP 能力
